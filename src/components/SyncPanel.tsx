@@ -1,18 +1,164 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Download, Upload, Copy, Check, RefreshCw, Smartphone, QrCode, Scan, Pause, Play, RotateCcw } from 'lucide-react';
+import {
+  Download,
+  Upload,
+  Copy,
+  Check,
+  RefreshCw,
+  Smartphone,
+  QrCode,
+  Scan,
+  Pause,
+  Play,
+  RotateCcw,
+  Clock,
+  CheckCircle2,
+  Loader2
+} from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { Meal, Beneficiaries, ScheduleMode, ReferenceIngredient, ApiSettings, ArchivedEvaluation } from '../types';
 
-const QR_SCAN_STORAGE_KEY = 'smartresto_qr_scan_state';
+const QR_SCAN_STORAGE_KEY = 'smartresto_qr_scan_state_v2';
+const LEGACY_QR_SCAN_STORAGE_KEY = 'smartresto_qr_scan_state';
+const QR_INTERVAL_MS = 250;
+const CHUNK_SIZE = 250;
+const DEFAULT_FRAME_MS = 350;
 
 interface SyncPanelProps {
-  mode: ScheduleMode; setMode: (m: ScheduleMode) => void;
-  beneficiaries: Beneficiaries; setBeneficiaries: (b: Beneficiaries) => void;
-  meals: Meal[]; setMeals: (m: Meal[]) => void;
-  referenceIngredients: ReferenceIngredient[]; setReferenceIngredients: (r: ReferenceIngredient[]) => void;
-  apiSettings: ApiSettings; setApiSettings: (a: ApiSettings) => void;
-  archivedEvaluations: ArchivedEvaluation[]; setArchivedEvaluations: (e: ArchivedEvaluation[]) => void;
+  mode: ScheduleMode; setMode: React.Dispatch<React.SetStateAction<ScheduleMode>>;
+  beneficiaries: Beneficiaries; setBeneficiaries: React.Dispatch<React.SetStateAction<Beneficiaries>>;
+  meals: Meal[]; setMeals: React.Dispatch<React.SetStateAction<Meal[]>>;
+  referenceIngredients: ReferenceIngredient[]; setReferenceIngredients: React.Dispatch<React.SetStateAction<ReferenceIngredient[]>>;
+  apiSettings: ApiSettings; setApiSettings: React.Dispatch<React.SetStateAction<ApiSettings>>;
+  archivedEvaluations: ArchivedEvaluation[]; setArchivedEvaluations: React.Dispatch<React.SetStateAction<ArchivedEvaluation[]>>;
+}
+
+interface QrFrame {
+  value: string;
+  partKey: string;
+  partLabel: string;
+  partIndex: number;
+  totalParts: number;
+  chunkIndex: number;
+  partTotalChunks: number;
+}
+
+interface GenPartSummary {
+  partKey: string;
+  label: string;
+  totalChunks: number;
+  startFrameIndex: number;
+}
+
+interface ScannedPartState {
+  partKey: string;
+  partIndex: number;
+  totalChunks: number;
+  chunks: (string | null)[];
+  loaded: boolean;
+}
+
+interface ScanSessionState {
+  sid: string;
+  totalParts: number;
+  totalFrames: number;
+  parts: Record<string, ScannedPartState>;
+  emaMsPerFrame: number;
+}
+
+function getSessionParts(session: ScanSessionState): ScannedPartState[] {
+  return Object.keys(session.parts).map(key => session.parts[key]);
+}
+
+function mergeById<T extends { id: string }>(existing: T[], incoming: T[]): T[] {
+  const map = new Map(existing.map(item => [item.id, item]));
+  for (const item of incoming) {
+    map.set(item.id, item);
+  }
+  return Array.from(map.values());
+}
+
+function getPartLabel(partKey: string): string {
+  if (partKey === 'cfg') return 'الإعدادات والمستفيدون';
+  if (partKey === 'ref') return 'المواد المرجعية';
+  if (partKey.startsWith('ref:')) {
+    const idx = parseInt(partKey.split(':')[1], 10);
+    return `المواد المرجعية (دفعة ${isNaN(idx) ? 1 : idx + 1})`;
+  }
+  if (partKey === 'meals') return 'الوجبات';
+  if (partKey.startsWith('meals:')) {
+    const idx = parseInt(partKey.split(':')[1], 10);
+    return `الوجبات (دفعة ${isNaN(idx) ? 1 : idx + 1})`;
+  }
+  if (partKey === 'eval') return 'التقييمات المؤرشفة';
+  if (partKey.startsWith('eval:')) {
+    const idx = parseInt(partKey.split(':')[1], 10);
+    return `التقييمات المؤرشفة (${isNaN(idx) ? 1 : idx + 1})`;
+  }
+  return 'بيانات المزامنة';
+}
+
+function formatDuration(totalSeconds: number): string {
+  const s = Math.max(0, Math.round(totalSeconds));
+  if (s === 0) return 'أقل من ثانية';
+  if (s < 60) return `${s} ثانية`;
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return secs > 0 ? `${mins} د و ${secs} ث` : `${mins} دقيقة`;
+}
+
+async function compressToPayload(obj: unknown): Promise<string> {
+  const json = JSON.stringify(obj);
+  const bytes = new TextEncoder().encode(json);
+  let rawBin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    rawBin += String.fromCharCode(bytes[i]);
+  }
+  const b64Payload = 'b64:' + btoa(rawBin);
+
+  if (typeof CompressionStream !== 'undefined') {
+    try {
+      const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+      const buf = await new Response(stream).arrayBuffer();
+      const compBytes = new Uint8Array(buf);
+      let gzBin = '';
+      for (let i = 0; i < compBytes.length; i++) {
+        gzBin += String.fromCharCode(compBytes[i]);
+      }
+      const gzPayload = 'gz:' + btoa(gzBin);
+      return gzPayload.length < b64Payload.length ? gzPayload : b64Payload;
+    } catch {
+      return b64Payload;
+    }
+  }
+  return b64Payload;
+}
+
+async function decompressPayload<T = any>(encoded: string): Promise<T> {
+  if (encoded.startsWith('gz:')) {
+    const bin = atob(encoded.slice(3));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const text = await new Response(stream).text();
+    return JSON.parse(text);
+  }
+  const raw = encoded.startsWith('b64:') ? encoded.slice(4) : encoded;
+  const bin = atob(raw);
+  try {
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const decoded = new TextDecoder().decode(bytes);
+    return JSON.parse(decoded);
+  } catch {
+    const decoded = decodeURIComponent(bin);
+    return JSON.parse(decoded);
+  }
 }
 
 export default function SyncPanel({
@@ -28,67 +174,89 @@ export default function SyncPanel({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [pasteData, setPasteData] = useState('');
 
-  // QR Sync State
+  // QR Generator State
   const [isGeneratingQR, setIsGeneratingQR] = useState(false);
+  const [isPreparingQR, setIsPreparingQR] = useState(false);
   const [isQRPaused, setIsQRPaused] = useState(false);
-  const [qrChunks, setQrChunks] = useState<string[]>([]);
+  const [qrFrames, setQrFrames] = useState<QrFrame[]>([]);
+  const [genParts, setGenParts] = useState<GenPartSummary[]>([]);
   const [chunkIdx, setChunkIdx] = useState(0);
 
+  // QR Scanner State (Sectioned + Legacy support)
   const [isScanningQR, setIsScanningQR] = useState(false);
-  const [scanProgress, setScanProgress] = useState({ current: 0, total: 0 });
-  const scannedChunksRef = useRef<(string | null)[]>([]);
-  const totalChunksRef = useRef<number>(0);
+  const [scanSession, setScanSession] = useState<ScanSessionState | null>(null);
+  const [legacyProgress, setLegacyProgress] = useState({ current: 0, total: 0 });
+  const [lastLoadedPartMsg, setLastLoadedPartMsg] = useState('');
+  const [, setEtaTick] = useState(0);
+
+  const scanSessionRef = useRef<ScanSessionState | null>(null);
+  const legacyChunksRef = useRef<(string | null)[]>([]);
+  const legacyTotalRef = useRef<number>(0);
+  const lastFrameTimeRef = useRef<number>(0);
+  const sessionCapturedRef = useRef<number>(0);
+  const pendingApplyRef = useRef<Promise<void>[]>([]);
 
   // Restore saved partial QR scan progress on mount
   useEffect(() => {
     try {
+      localStorage.removeItem(LEGACY_QR_SCAN_STORAGE_KEY);
       const saved = localStorage.getItem(QR_SCAN_STORAGE_KEY);
       if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed.total === 'number' && Array.isArray(parsed.chunks) && parsed.chunks.length === parsed.total) {
-          totalChunksRef.current = parsed.total;
-          scannedChunksRef.current = parsed.chunks;
-          const currentCount = parsed.chunks.filter(Boolean).length;
-          if (currentCount > 0 && currentCount < parsed.total) {
-            setScanProgress({ current: currentCount, total: parsed.total });
+        const parsed: ScanSessionState = JSON.parse(saved);
+        if (parsed && parsed.sid && parsed.totalParts > 0 && parsed.totalFrames > 0 && parsed.parts) {
+          const partsList = getSessionParts(parsed);
+          const captured = partsList.reduce(
+            (sum, p) => sum + p.chunks.filter(Boolean).length,
+            0
+          );
+          const loadedCount = partsList.filter(p => p.loaded).length;
+          if (captured > 0 && loadedCount < parsed.totalParts) {
+            scanSessionRef.current = parsed;
+            setScanSession(parsed);
           } else {
             localStorage.removeItem(QR_SCAN_STORAGE_KEY);
-            totalChunksRef.current = 0;
-            scannedChunksRef.current = [];
           }
         }
       }
-    } catch (e) {
+    } catch {
       localStorage.removeItem(QR_SCAN_STORAGE_KEY);
     }
   }, []);
 
-  const saveScanProgress = (total: number, chunks: (string | null)[]) => {
+  const saveScanSession = (session: ScanSessionState) => {
     try {
-      localStorage.setItem(QR_SCAN_STORAGE_KEY, JSON.stringify({ total, chunks }));
-    } catch (e) {}
+      localStorage.setItem(QR_SCAN_STORAGE_KEY, JSON.stringify(session));
+    } catch {
+      // ignore storage quota errors
+    }
   };
 
   const clearScanProgress = () => {
-    scannedChunksRef.current = [];
-    totalChunksRef.current = 0;
-    setScanProgress({ current: 0, total: 0 });
+    scanSessionRef.current = null;
+    legacyChunksRef.current = [];
+    legacyTotalRef.current = 0;
+    pendingApplyRef.current = [];
+    sessionCapturedRef.current = 0;
+    lastFrameTimeRef.current = Date.now();
+    setScanSession(null);
+    setLegacyProgress({ current: 0, total: 0 });
+    setLastLoadedPartMsg('');
     try {
       localStorage.removeItem(QR_SCAN_STORAGE_KEY);
-    } catch (e) {}
+    } catch {}
   };
-  
+
   // Audio for feedback
-  const beep = () => {
+  const beep = (freq = 800, duration = 0.08) => {
     try {
       const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
       const osc = ctx.createOscillator();
       osc.type = 'sine';
-      osc.frequency.setValueAtTime(800, ctx.currentTime);
+      osc.frequency.setValueAtTime(freq, ctx.currentTime);
       osc.connect(ctx.destination);
       osc.start();
-      osc.stop(ctx.currentTime + 0.1);
-    } catch(e) {}
+      osc.stop(ctx.currentTime + duration);
+    } catch {}
   };
 
   const getSyncData = () => {
@@ -109,7 +277,7 @@ export default function SyncPanel({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `smartresto-backup-${new Date().toISOString().slice(0,10)}.json`;
+    a.download = `smartresto-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
     setMsg('تم تصدير البيانات بنجاح كملف.');
@@ -118,12 +286,12 @@ export default function SyncPanel({
   const handleCopyText = () => {
     const dataStr = JSON.stringify(getSyncData());
     const bytes = new TextEncoder().encode(dataStr);
-    let binString = "";
+    let binString = '';
     for (let i = 0; i < bytes.length; i++) {
       binString += String.fromCharCode(bytes[i]);
     }
     const base64 = btoa(binString);
-    
+
     navigator.clipboard.writeText(base64).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 3000);
@@ -140,6 +308,34 @@ export default function SyncPanel({
     if (data.archivedEvaluations) setArchivedEvaluations(data.archivedEvaluations);
   };
 
+  const applyPartData = async (partKey: string, joinedPayload: string) => {
+    const payload = await decompressPayload(joinedPayload);
+
+    if (partKey === 'cfg') {
+      if (payload.mode) setMode(payload.mode);
+      if (payload.beneficiaries) setBeneficiaries(payload.beneficiaries);
+      if (payload.apiSettings) setApiSettings(payload.apiSettings);
+    } else if (partKey === 'ref') {
+      if (Array.isArray(payload)) setReferenceIngredients(payload);
+    } else if (partKey.startsWith('ref:')) {
+      if (Array.isArray(payload)) {
+        setReferenceIngredients(prev => mergeById(prev, payload));
+      }
+    } else if (partKey === 'meals') {
+      if (Array.isArray(payload)) setMeals(payload);
+    } else if (partKey.startsWith('meals:')) {
+      if (Array.isArray(payload)) {
+        setMeals(prev => mergeById(prev, payload));
+      }
+    } else if (partKey === 'eval') {
+      if (Array.isArray(payload)) setArchivedEvaluations(payload);
+    } else if (partKey.startsWith('eval:')) {
+      if (Array.isArray(payload)) {
+        setArchivedEvaluations(prev => mergeById(prev, payload));
+      }
+    }
+  };
+
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -150,7 +346,7 @@ export default function SyncPanel({
         const data = JSON.parse(result);
         loadData(data);
         setMsg('تم استيراد البيانات من الملف بنجاح!');
-      } catch (err) {
+      } catch {
         setMsg('حدث خطأ أثناء قراءة الملف. تأكد من أنه ملف صالح.');
       }
     };
@@ -163,7 +359,7 @@ export default function SyncPanel({
     try {
       const base64 = pasteData.trim();
       const binString = atob(base64);
-      
+
       try {
         const bytes = new Uint8Array(binString.length);
         for (let i = 0; i < binString.length; i++) {
@@ -172,55 +368,155 @@ export default function SyncPanel({
         const decoded = new TextDecoder().decode(bytes);
         const data = JSON.parse(decoded);
         loadData(data);
-      } catch (e) {
-        // Fallback for older versions
+      } catch {
         const decoded = decodeURIComponent(binString);
         const data = JSON.parse(decoded);
         loadData(data);
       }
-      
+
       setPasteData('');
       setMsg('تم استيراد البيانات من النص بنجاح!');
-    } catch (err) {
+    } catch {
       setMsg('النص غير صالح. تأكد من نسخ الرمز بالكامل.');
     }
   };
 
-  // --- QR Generator Logic ---
-  const CHUNK_SIZE = 250; // max safe size for reliable fast scanning
-  const startGeneratingQR = () => {
-    const dataStr = JSON.stringify(getSyncData());
-    
-    // Optimized Base64 encoding for Unicode (reduces size dramatically)
-    const bytes = new TextEncoder().encode(dataStr);
-    let binString = "";
-    for (let i = 0; i < bytes.length; i++) {
-      binString += String.fromCharCode(bytes[i]);
-    }
-    const base64 = btoa(binString);
-    
-    const total = Math.ceil(base64.length / CHUNK_SIZE);
-    const chunks: string[] = [];
-    for (let i = 0; i < total; i++) {
-      chunks.push(`${i + 1}/${total}|${base64.substring(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE)}`);
-    }
-    setQrChunks(chunks);
-    setChunkIdx(0);
-    setIsQRPaused(false);
-    setIsGeneratingQR(true);
+  // --- QR Generator Logic (Sectioned & Compressed) ---
+  const startGeneratingQR = async () => {
+    setIsPreparingQR(true);
     setMsg('');
+    try {
+      const rawParts: { partKey: string; label: string; data: unknown }[] = [
+        {
+          partKey: 'cfg',
+          label: 'الإعدادات والمستفيدون',
+          data: { mode, beneficiaries, apiSettings }
+        }
+      ];
+
+      if (referenceIngredients.length <= 35) {
+        rawParts.push({
+          partKey: 'ref',
+          label: 'المواد المرجعية',
+          data: referenceIngredients
+        });
+      } else {
+        for (let i = 0; i < referenceIngredients.length; i += 35) {
+          const batchIdx = Math.floor(i / 35);
+          rawParts.push({
+            partKey: `ref:${batchIdx}`,
+            label: `المواد المرجعية (دفعة ${batchIdx + 1})`,
+            data: referenceIngredients.slice(i, i + 35)
+          });
+        }
+      }
+
+      if (meals.length <= 6) {
+        rawParts.push({
+          partKey: 'meals',
+          label: 'الوجبات',
+          data: meals
+        });
+      } else {
+        for (let i = 0; i < meals.length; i += 6) {
+          const batchIdx = Math.floor(i / 6);
+          rawParts.push({
+            partKey: `meals:${batchIdx}`,
+            label: `الوجبات (دفعة ${batchIdx + 1})`,
+            data: meals.slice(i, i + 6)
+          });
+        }
+      }
+
+      if (archivedEvaluations.length === 1) {
+        rawParts.push({
+          partKey: 'eval',
+          label: 'التقييمات المؤرشفة',
+          data: archivedEvaluations
+        });
+      } else if (archivedEvaluations.length > 1) {
+        for (let i = 0; i < archivedEvaluations.length; i++) {
+          rawParts.push({
+            partKey: `eval:${i}`,
+            label: `التقييمات المؤرشفة (${i + 1})`,
+            data: [archivedEvaluations[i]]
+          });
+        }
+      }
+
+      const encodedParts = await Promise.all(
+        rawParts.map(async (p) => {
+          const payload = await compressToPayload(p.data);
+          const cTotal = Math.max(1, Math.ceil(payload.length / CHUNK_SIZE));
+          const chunks: string[] = [];
+          for (let c = 0; c < cTotal; c++) {
+            chunks.push(payload.substring(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE));
+          }
+          return { ...p, chunks, cTotal };
+        })
+      );
+
+      const sid = Math.random().toString(36).slice(2, 6);
+      const totalParts = encodedParts.length;
+      const totalFrames = encodedParts.reduce((sum, p) => sum + p.cTotal, 0);
+
+      const frames: QrFrame[] = [];
+      const summaries: GenPartSummary[] = [];
+
+      encodedParts.forEach((p, idx) => {
+        const pIdx = idx + 1;
+        summaries.push({
+          partKey: p.partKey,
+          label: p.label,
+          totalChunks: p.cTotal,
+          startFrameIndex: frames.length
+        });
+
+        p.chunks.forEach((chunkData, cIdx0) => {
+          const cIdx = cIdx0 + 1;
+          frames.push({
+            value: `P|${sid}|${pIdx}/${totalParts}|${p.partKey}|${cIdx}/${p.cTotal}|${totalFrames}|${chunkData}`,
+            partKey: p.partKey,
+            partLabel: p.label,
+            partIndex: pIdx,
+            totalParts,
+            chunkIndex: cIdx,
+            partTotalChunks: p.cTotal
+          });
+        });
+      });
+
+      setQrFrames(frames);
+      setGenParts(summaries);
+      setChunkIdx(0);
+      setIsQRPaused(false);
+      setIsGeneratingQR(true);
+    } catch (err) {
+      console.error('QR Prepare Error:', err);
+      setMsg('تعذر تجهيز رموز QR للمزامنة.');
+    } finally {
+      setIsPreparingQR(false);
+    }
   };
 
   useEffect(() => {
     let interval: any;
-    if (isGeneratingQR && !isQRPaused && qrChunks.length > 0) {
+    if (isGeneratingQR && !isQRPaused && qrFrames.length > 0) {
       interval = setInterval(() => {
-        setChunkIdx((prev) => (prev + 1) % qrChunks.length);
-      }, 250); // 250ms interval for faster QR display
+        setChunkIdx((prev) => (prev + 1) % qrFrames.length);
+      }, QR_INTERVAL_MS);
     }
     return () => clearInterval(interval);
-  }, [isGeneratingQR, isQRPaused, qrChunks]);
+  }, [isGeneratingQR, isQRPaused, qrFrames]);
 
+  // Smooth live ETA refresh while scanning
+  useEffect(() => {
+    if (!isScanningQR) return;
+    const timer = setInterval(() => {
+      setEtaTick(t => t + 1);
+    }, 500);
+    return () => clearInterval(timer);
+  }, [isScanningQR]);
 
   // --- QR Scanner Logic ---
   useEffect(() => {
@@ -229,12 +525,151 @@ export default function SyncPanel({
 
     const startScanner = async () => {
       try {
-        html5QrCode = new Html5Qrcode("qr-reader");
+        html5QrCode = new Html5Qrcode('qr-reader');
         const config = { fps: 30, qrbox: { width: 250, height: 250 } };
-        
+
         let isDone = false;
+        const stopAndFinalize = (message: string, clearProgress: boolean) => {
+          const finalize = () => {
+            if (clearProgress) clearScanProgress();
+            if (isComponentMounted) {
+              setIsScanningQR(false);
+              setMsg(message);
+            }
+          };
+
+          if (html5QrCode && html5QrCode.isScanning) {
+            html5QrCode
+              .stop()
+              .then(() => {
+                html5QrCode?.clear();
+                finalize();
+              })
+              .catch(() => finalize());
+          } else {
+            finalize();
+          }
+        };
+
         const onScanSuccess = (text: string) => {
           if (isDone) return;
+
+          // 1) New Sectioned Protocol: P|sid|pIdx/pTotal|partKey|cIdx/cTotal|totalFrames|chunkData
+          if (text.startsWith('P|')) {
+            const segs = text.split('|');
+            if (segs.length < 7) return;
+
+            const sid = segs[1];
+            const [pIdxStr, pTotalStr] = segs[2].split('/');
+            const partKey = segs[3];
+            const [cIdxStr, cTotalStr] = segs[4].split('/');
+            const totalFrames = parseInt(segs[5], 10);
+            const chunkData = segs.slice(6).join('|');
+
+            const pIdx = parseInt(pIdxStr, 10);
+            const pTotal = parseInt(pTotalStr, 10);
+            const cIdx = parseInt(cIdxStr, 10);
+            const cTotal = parseInt(cTotalStr, 10);
+
+            if (
+              !sid ||
+              isNaN(pIdx) || isNaN(pTotal) || pTotal <= 0 ||
+              isNaN(cIdx) || isNaN(cTotal) || cTotal <= 0 ||
+              isNaN(totalFrames) || totalFrames <= 0 ||
+              cIdx < 1 || cIdx > cTotal
+            ) {
+              return;
+            }
+
+            let session = scanSessionRef.current;
+            if (!session || session.sid !== sid) {
+              session = {
+                sid,
+                totalParts: pTotal,
+                totalFrames,
+                parts: {},
+                emaMsPerFrame: DEFAULT_FRAME_MS
+              };
+              pendingApplyRef.current = [];
+            }
+
+            const existingPart = session.parts[partKey];
+            const part: ScannedPartState = existingPart
+              ? { ...existingPart, chunks: [...existingPart.chunks] }
+              : {
+                  partKey,
+                  partIndex: pIdx,
+                  totalChunks: cTotal,
+                  chunks: new Array(cTotal).fill(null),
+                  loaded: false
+                };
+
+            if (part.loaded || part.chunks[cIdx - 1]) {
+              return;
+            }
+
+            // Record frame capture timing for live ETA
+            const now = Date.now();
+            let nextEma = session.emaMsPerFrame || DEFAULT_FRAME_MS;
+            if (sessionCapturedRef.current > 0 && lastFrameTimeRef.current > 0) {
+              const dt = now - lastFrameTimeRef.current;
+              const clamped = Math.min(2000, Math.max(180, dt));
+              nextEma = Math.round(nextEma * 0.65 + clamped * 0.35);
+            }
+            lastFrameTimeRef.current = now;
+            sessionCapturedRef.current += 1;
+
+            part.chunks[cIdx - 1] = chunkData;
+            const partComplete = part.chunks.every(Boolean);
+            if (partComplete) {
+              part.loaded = true;
+            }
+
+            const updatedSession: ScanSessionState = {
+              ...session,
+              totalParts: pTotal,
+              totalFrames,
+              emaMsPerFrame: nextEma,
+              parts: {
+                ...session.parts,
+                [partKey]: part
+              }
+            };
+
+            scanSessionRef.current = updatedSession;
+            saveScanSession(updatedSession);
+            if (isComponentMounted) {
+              setScanSession(updatedSession);
+            }
+
+            if (partComplete) {
+              beep(1050, 0.12);
+              const joined = part.chunks.join('');
+              const applyPromise = applyPartData(partKey, joined)
+                .then(() => {
+                  if (isComponentMounted) {
+                    setLastLoadedPartMsg(`تم تحميل "${getPartLabel(partKey)}" فوراً!`);
+                  }
+                })
+                .catch((err) => {
+                  console.error('Failed to apply part:', partKey, err);
+                });
+              pendingApplyRef.current.push(applyPromise);
+
+              const loadedPartsCount = getSessionParts(updatedSession).filter(p => p.loaded).length;
+              if (loadedPartsCount >= updatedSession.totalParts) {
+                isDone = true;
+                Promise.all(pendingApplyRef.current).then(() => {
+                  stopAndFinalize('تم مسح وتحميل جميع أجزاء البيانات بنجاح!', true);
+                });
+              }
+            } else {
+              beep(800, 0.07);
+            }
+            return;
+          }
+
+          // 2) Legacy Single-Blob Protocol fallback: m/n|base64
           const parts = text.split('|');
           if (parts.length >= 2) {
             const header = parts[0].split('/');
@@ -242,61 +677,41 @@ export default function SyncPanel({
               const m = parseInt(header[0], 10);
               const n = parseInt(header[1], 10);
               const dataPart = parts.slice(1).join('|');
-              
-              if (totalChunksRef.current === 0 || totalChunksRef.current !== n) {
-                totalChunksRef.current = n;
-                scannedChunksRef.current = new Array(n).fill(null);
+
+              if (isNaN(m) || isNaN(n) || n <= 0) return;
+
+              if (legacyTotalRef.current === 0 || legacyTotalRef.current !== n) {
+                legacyTotalRef.current = n;
+                legacyChunksRef.current = new Array(n).fill(null);
               }
-              
-              if (m > 0 && m <= n && !scannedChunksRef.current[m - 1]) {
-                scannedChunksRef.current[m - 1] = dataPart;
-                saveScanProgress(n, scannedChunksRef.current);
-                const currentCount = scannedChunksRef.current.filter(Boolean).length;
-                setScanProgress({ current: currentCount, total: n });
-                beep(); // feedback beep on new chunk
-                
+
+              if (m > 0 && m <= n && !legacyChunksRef.current[m - 1]) {
+                legacyChunksRef.current[m - 1] = dataPart;
+                const currentCount = legacyChunksRef.current.filter(Boolean).length;
+                if (isComponentMounted) {
+                  setLegacyProgress({ current: currentCount, total: n });
+                }
+                beep(800, 0.08);
+
                 if (currentCount === n) {
                   isDone = true;
-                  
-                  const processScan = () => {
+                  const fullBase64 = legacyChunksRef.current.join('');
+                  try {
+                    const binString = atob(fullBase64);
                     try {
-                      const fullBase64 = scannedChunksRef.current.join('');
-                      const binString = atob(fullBase64);
-                      
-                      try {
-                        const bytes = new Uint8Array(binString.length);
-                        for (let i = 0; i < binString.length; i++) {
-                          bytes[i] = binString.charCodeAt(i);
-                        }
-                        const decoded = new TextDecoder().decode(bytes);
-                        const data = JSON.parse(decoded);
-                        loadData(data);
-                      } catch (e1) {
-                        const decoded = decodeURIComponent(binString);
-                        const data = JSON.parse(decoded);
-                        loadData(data);
+                      const bytes = new Uint8Array(binString.length);
+                      for (let i = 0; i < binString.length; i++) {
+                        bytes[i] = binString.charCodeAt(i);
                       }
-                      
-                      clearScanProgress();
-                      if (isComponentMounted) setMsg('تم مسح واستيراد البيانات عبر QR بنجاح!');
-                    } catch(err) {
-                      clearScanProgress();
-                      if (isComponentMounted) setMsg('حدث خطأ في تجميع أو معالجة بيانات الـ QR.');
+                      const decoded = new TextDecoder().decode(bytes);
+                      loadData(JSON.parse(decoded));
+                    } catch {
+                      const decoded = decodeURIComponent(binString);
+                      loadData(JSON.parse(decoded));
                     }
-                  };
-
-                  if (html5QrCode && html5QrCode.isScanning) {
-                    html5QrCode.stop().then(() => {
-                      html5QrCode?.clear();
-                      if (isComponentMounted) setIsScanningQR(false);
-                      processScan();
-                    }).catch(() => {
-                      if (isComponentMounted) setIsScanningQR(false);
-                      processScan();
-                    });
-                  } else {
-                    if (isComponentMounted) setIsScanningQR(false);
-                    processScan();
+                    stopAndFinalize('تم مسح واستيراد البيانات عبر QR بنجاح!', true);
+                  } catch {
+                    stopAndFinalize('حدث خطأ في تجميع أو معالجة بيانات الـ QR.', true);
                   }
                 }
               }
@@ -304,43 +719,73 @@ export default function SyncPanel({
           }
         };
 
-        // Try environment camera first
         try {
-          await html5QrCode.start({ facingMode: "environment" }, config, onScanSuccess, () => {});
-        } catch (e) {
-          // Fallback to user camera if environment is not available
+          await html5QrCode.start({ facingMode: 'environment' }, config, onScanSuccess, () => {});
+        } catch {
           if (isComponentMounted) {
             try {
-              await html5QrCode.start({ facingMode: "user" }, config, onScanSuccess, () => {});
-            } catch (e2) {
-              if (isComponentMounted) setMsg("تعذر الوصول إلى الكاميرا. يرجى التأكد من الصلاحيات.");
+              await html5QrCode.start({ facingMode: 'user' }, config, onScanSuccess, () => {});
+            } catch {
+              if (isComponentMounted) setMsg('تعذر الوصول إلى الكاميرا. يرجى التأكد من الصلاحيات.');
             }
           }
         }
       } catch (err) {
-        console.error("QR Scanner Error:", err);
+        console.error('QR Scanner Error:', err);
         if (isComponentMounted) {
-          setMsg("تعذر تشغيل الكاميرا.");
+          setMsg('تعذر تشغيل الكاميرا.');
         }
       }
     };
 
     if (isScanningQR) {
       setMsg('');
-      
-      // Delay start slightly to ensure DOM element is ready
-      setTimeout(() => {
+      lastFrameTimeRef.current = Date.now();
+      sessionCapturedRef.current = 0;
+
+      const t = setTimeout(() => {
         if (isComponentMounted) startScanner();
       }, 100);
+
+      return () => {
+        clearTimeout(t);
+        isComponentMounted = false;
+        if (html5QrCode && html5QrCode.isScanning) {
+          html5QrCode.stop().then(() => html5QrCode?.clear()).catch(console.error);
+        }
+      };
     }
 
     return () => {
       isComponentMounted = false;
-      if (html5QrCode && html5QrCode.isScanning) {
-        html5QrCode.stop().then(() => html5QrCode?.clear()).catch(console.error);
-      }
     };
   }, [isScanningQR]);
+
+  // Derived Scan Metrics & ETA
+  const scannedPartsList = scanSession ? getSessionParts(scanSession) : [];
+  const capturedFramesCount = scanSession
+    ? scannedPartsList.reduce((sum, p) => sum + p.chunks.filter(Boolean).length, 0)
+    : legacyProgress.current;
+  const totalFramesCount = scanSession ? scanSession.totalFrames : legacyProgress.total;
+  const loadedPartsCount = scanSession
+    ? scannedPartsList.filter(p => p.loaded).length
+    : 0;
+  const totalPartsCount = scanSession ? scanSession.totalParts : 0;
+  const remainingFramesCount = Math.max(0, totalFramesCount - capturedFramesCount);
+  const scanEtaSeconds = scanSession && remainingFramesCount > 0
+    ? Math.max(1, Math.ceil((remainingFramesCount * (scanSession.emaMsPerFrame || DEFAULT_FRAME_MS)) / 1000))
+    : legacyProgress.total > 0 && remainingFramesCount > 0
+      ? Math.max(1, Math.ceil((remainingFramesCount * DEFAULT_FRAME_MS) / 1000))
+      : 0;
+  const hasSavedPartialScan = !isScanningQR && totalFramesCount > 0 && capturedFramesCount > 0 && capturedFramesCount < totalFramesCount;
+  const scanPercent = totalFramesCount > 0 ? Math.round((capturedFramesCount / totalFramesCount) * 100) : 0;
+
+  // Derived Generator Metrics & ETA
+  const currentFrame = qrFrames[chunkIdx];
+  const genTotalCycleSec = qrFrames.length > 0 ? Math.max(1, Math.ceil((qrFrames.length * QR_INTERVAL_MS) / 1000)) : 0;
+  const genRemainingCycleSec = qrFrames.length > 0 ? Math.max(1, Math.ceil(((qrFrames.length - chunkIdx) * QR_INTERVAL_MS) / 1000)) : 0;
+
+  const sortedScannedParts = [...scannedPartsList].sort((a, b) => a.partIndex - b.partIndex);
 
   return (
     <div className="space-y-6 max-w-4xl mx-auto pb-20">
@@ -349,34 +794,34 @@ export default function SyncPanel({
           <RefreshCw className="w-6 h-6 text-emerald-400" />
           المزامنة والنسخ الاحتياطي
         </h2>
-        
+
         <p className="text-emerald-100/70 text-sm mb-8 leading-relaxed">
-          يتيح لك هذا القسم مزامنة البيانات بين الحاسوب والهاتف، أو أخذ نسخة احتياطية من معلوماتك.
-          يمكنك تصدير البيانات كملف أو نسخها كنص لمشاركتها عبر تطبيقات المراسلة.
+          يتيح لك هذا القسم مزامنة البيانات بين الحاسوب والهاتف بسلاسة؛ حيث يتم تقسيم البيانات إلى أجزاء مستقلة لتحميل كل جزء فور اكتماله مع عرض المدة الزمنية المتوقعة وإمكانية الإيقاف المؤقت والاستئناف.
         </p>
 
         {msg && (
           <div className="mb-6 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-sm flex items-center gap-2">
-            <Check className="w-4 h-4" />
+            <Check className="w-4 h-4 shrink-0" />
             {msg}
           </div>
         )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-          
+
           {/* Export Section */}
           <div className="space-y-4">
             <h3 className="text-lg font-bold text-emerald-300 border-b border-emerald-500/20 pb-2">تصدير البيانات (من هذا الجهاز)</h3>
-            
+
             <button
               onClick={startGeneratingQR}
-              className="w-full flex items-center justify-center gap-3 py-3 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-900 rounded-xl transition-all font-bold text-sm shadow-[0_0_20px_rgba(16,185,129,0.3)] hover:shadow-[0_0_30px_rgba(16,185,129,0.5)]"
+              disabled={isPreparingQR}
+              className="w-full flex items-center justify-center gap-3 py-3 px-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-900 rounded-xl transition-all font-bold text-sm shadow-[0_0_20px_rgba(16,185,129,0.3)] hover:shadow-[0_0_30px_rgba(16,185,129,0.5)]"
             >
-              <QrCode className="w-5 h-5" />
-              توليد رمز QR (سريع ومتسلسل)
+              {isPreparingQR ? <Loader2 className="w-5 h-5 animate-spin" /> : <QrCode className="w-5 h-5" />}
+              {isPreparingQR ? 'جاري تقسيم وتجهيز الرموز...' : 'توليد رمز QR (سريع ومقسّم)'}
             </button>
 
-            {!isGeneratingQR && qrChunks.length > 0 && (
+            {!isGeneratingQR && qrFrames.length > 0 && (
               <button
                 onClick={() => {
                   setIsQRPaused(false);
@@ -385,7 +830,7 @@ export default function SyncPanel({
                 className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 rounded-xl transition-all font-medium text-sm"
               >
                 <Play className="w-4 h-4" />
-                استئناف عرض QR (من الجزء {chunkIdx + 1} من {qrChunks.length})
+                استئناف عرض QR (الرمز {chunkIdx + 1} من {qrFrames.length})
               </button>
             )}
 
@@ -409,35 +854,46 @@ export default function SyncPanel({
           {/* Import Section */}
           <div className="space-y-4">
             <h3 className="text-lg font-bold text-blue-300 border-b border-blue-500/20 pb-2">استيراد البيانات (إلى هذا الجهاز)</h3>
-            
+
             <button
               onClick={() => setIsScanningQR(!isScanningQR)}
               className="w-full flex items-center justify-center gap-3 py-3 px-4 bg-blue-500 hover:bg-blue-400 text-slate-900 rounded-xl transition-all font-bold text-sm shadow-[0_0_20px_rgba(59,130,246,0.3)] hover:shadow-[0_0_30px_rgba(59,130,246,0.5)]"
             >
               {isScanningQR ? (
                 <Pause className="w-5 h-5" />
-              ) : scanProgress.total > 0 && scanProgress.current > 0 && scanProgress.current < scanProgress.total ? (
+              ) : hasSavedPartialScan ? (
                 <Play className="w-5 h-5" />
               ) : (
                 <Scan className="w-5 h-5" />
               )}
               {isScanningQR
                 ? 'إيقاف مؤقت للمسح'
-                : scanProgress.total > 0 && scanProgress.current > 0 && scanProgress.current < scanProgress.total
-                  ? `استئناف مسح QR (${scanProgress.current} من ${scanProgress.total})`
+                : hasSavedPartialScan
+                  ? `استئناف مسح QR (${capturedFramesCount} من ${totalFramesCount})`
                   : 'مسح رمز QR'}
             </button>
 
-            {!isScanningQR && scanProgress.total > 0 && scanProgress.current > 0 && scanProgress.current < scanProgress.total && (
-              <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/30 flex items-center justify-between gap-2 text-xs text-blue-200">
-                <span>تم حفظ {scanProgress.current} من {scanProgress.total} أجزاء للمزامنة</span>
-                <button
-                  onClick={clearScanProgress}
-                  className="flex items-center gap-1 text-red-300 hover:text-red-200 transition-colors font-medium shrink-0"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  إلغاء والبدء من جديد
-                </button>
+            {hasSavedPartialScan && (
+              <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/30 space-y-2 text-xs text-blue-200">
+                <div className="flex items-center justify-between gap-2">
+                  <span>
+                    تقدم محفوظ: {capturedFramesCount}/{totalFramesCount} رمز ({scanPercent}%)
+                    {totalPartsCount > 0 && ` • تم تحميل ${loadedPartsCount} من ${totalPartsCount} أجزاء`}
+                  </span>
+                  <button
+                    onClick={clearScanProgress}
+                    className="flex items-center gap-1 text-red-300 hover:text-red-200 transition-colors font-medium shrink-0"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    إلغاء والبدء من جديد
+                  </button>
+                </div>
+                {scanEtaSeconds > 0 && (
+                  <div className="flex items-center gap-1.5 text-blue-300/80">
+                    <Clock className="w-3.5 h-3.5" />
+                    المدة المتوقعة للاستكمال: ~{formatDuration(scanEtaSeconds)}
+                  </div>
+                )}
               </div>
             )}
 
@@ -482,20 +938,83 @@ export default function SyncPanel({
         {/* QR Scanner Modal / Inline UI */}
         {isScanningQR && (
           <div className="mt-8 p-6 glass-card border border-blue-500/30 rounded-2xl relative overflow-hidden">
-            <div className="absolute top-0 right-0 w-full h-1 bg-slate-800">
-              <div 
-                className="h-full bg-blue-500 transition-all duration-300" 
-                style={{ width: `${scanProgress.total > 0 ? (scanProgress.current / scanProgress.total) * 100 : 0}%` }} 
+            <div className="absolute top-0 right-0 w-full h-1.5 bg-slate-800">
+              <div
+                className="h-full bg-blue-500 transition-all duration-300"
+                style={{ width: `${scanPercent}%` }}
               />
             </div>
+
             <h3 className="text-lg font-bold text-center text-blue-300 mb-2">وجّه الكاميرا نحو رمز QR</h3>
-            {scanProgress.total > 0 && (
-              <p className="text-center text-blue-200 text-sm mb-4 font-bold">
-                تم التقاط: {scanProgress.current} من {scanProgress.total} أجزاء
+
+            {totalFramesCount > 0 ? (
+              <div className="mb-4 space-y-2 text-center">
+                <div className="flex flex-wrap items-center justify-center gap-3 text-sm text-blue-200 font-bold">
+                  <span>تم التقاط: {capturedFramesCount} من {totalFramesCount} رمز ({scanPercent}%)</span>
+                  {totalPartsCount > 0 && (
+                    <span className="text-emerald-300">
+                      • الأجزاء المحملة: {loadedPartsCount} من {totalPartsCount}
+                    </span>
+                  )}
+                </div>
+
+                {scanEtaSeconds > 0 && (
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-500/15 border border-blue-500/30 text-blue-200 text-xs font-medium">
+                    <Clock className="w-3.5 h-3.5 text-blue-400" />
+                    المدة الزمنية المتوقعة للاكتمال: ~{formatDuration(scanEtaSeconds)}
+                  </div>
+                )}
+
+                {lastLoadedPartMsg && (
+                  <div className="text-xs text-emerald-300 font-medium flex items-center justify-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {lastLoadedPartMsg}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-center text-blue-200/70 text-xs mb-4">
+                بمجرد التقاط أول رمز سيتم حساب المدة الزمنية المتوقعة وتحميل كل جزء فور اكتماله.
               </p>
             )}
+
             <div id="qr-reader" className="mx-auto rounded-xl overflow-hidden w-full max-w-sm bg-black" style={{ minHeight: '300px' }} />
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-4">
+
+            {/* Live Sectioned Parts Progress */}
+            {sortedScannedParts.length > 0 && (
+              <div className="mt-4 max-w-md mx-auto space-y-1.5">
+                <p className="text-xs text-slate-400 text-center mb-2">حالة تحميل أجزاء البيانات (يُحمّل كل جزء فور اكتماله):</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {sortedScannedParts.map((part) => {
+                    const partCaptured = part.chunks.filter(Boolean).length;
+                    return (
+                      <div
+                        key={part.partKey}
+                        className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                          part.loaded
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                            : 'bg-slate-900/60 border-blue-500/20 text-blue-200'
+                        }`}
+                      >
+                        <span className="truncate font-medium">{getPartLabel(part.partKey)}</span>
+                        {part.loaded ? (
+                          <span className="flex items-center gap-1 shrink-0 font-bold">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            تم التحميل
+                          </span>
+                        ) : (
+                          <span className="shrink-0 text-blue-300">
+                            {partCaptured}/{part.totalChunks}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-4">
               <button
                 onClick={() => setIsScanningQR(false)}
                 className="flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-blue-200 text-sm transition-colors"
@@ -503,7 +1022,7 @@ export default function SyncPanel({
                 <Pause className="w-4 h-4" />
                 إيقاف مؤقت (حفظ التقدم)
               </button>
-              {scanProgress.current > 0 && (
+              {capturedFramesCount > 0 && (
                 <button
                   onClick={clearScanProgress}
                   className="flex items-center gap-2 px-4 py-2 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-300 text-sm transition-colors"
@@ -517,21 +1036,62 @@ export default function SyncPanel({
         )}
 
         {/* QR Generator Modal / Inline UI */}
-        {isGeneratingQR && qrChunks.length > 0 && (
-          <div className="mt-8 p-6 glass-card border border-emerald-500/30 rounded-2xl text-center flex flex-col items-center">
-            <h3 className="text-lg font-bold text-emerald-300 mb-2">امسح الرمز من الجهاز الآخر</h3>
-            <p className="text-sm text-emerald-200/70 mb-6">
-              {isQRPaused
-                ? `متوقف مؤقتاً عند الجزء ${chunkIdx + 1} من ${qrChunks.length}.`
-                : `يتم عرض الرموز بشكل متتابع سريع (الجزء ${chunkIdx + 1} من ${qrChunks.length}). دع الكاميرا تمسح باستمرار.`}
-            </p>
-            <div className="p-4 bg-white rounded-2xl inline-block shadow-xl">
-              <QRCodeSVG 
-                value={qrChunks[chunkIdx]} 
-                size={300} 
-                level="L" // L is low error correction for smaller simpler QR codes (faster scanning)
+        {isGeneratingQR && currentFrame && (
+          <div className="mt-8 p-6 glass-card border border-emerald-500/30 rounded-2xl text-center flex flex-col items-center relative overflow-hidden">
+            <div className="absolute top-0 right-0 w-full h-1.5 bg-slate-800">
+              <div
+                className="h-full bg-emerald-500 transition-all duration-200"
+                style={{ width: `${Math.round(((chunkIdx + 1) / qrFrames.length) * 100)}%` }}
               />
             </div>
+
+            <h3 className="text-lg font-bold text-emerald-300 mb-1">امسح الرمز من الجهاز الآخر</h3>
+            <p className="text-sm text-emerald-200/90 font-medium mb-2">
+              القسم الحالي ({currentFrame.partIndex} من {currentFrame.totalParts}): {currentFrame.partLabel}
+              {' '}— الرمز {currentFrame.chunkIndex} من {currentFrame.partTotalChunks}
+            </p>
+            <p className="text-xs text-emerald-200/70 mb-3">
+              {isQRPaused
+                ? `متوقف مؤقتاً عند الرمز ${chunkIdx + 1} من ${qrFrames.length}.`
+                : `الإجمالي: الرمز ${chunkIdx + 1} من ${qrFrames.length}. يُحمّل كل قسم فور اكتمال مسحه.`}
+            </p>
+
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs mb-5">
+              <Clock className="w-3.5 h-3.5 text-emerald-400" />
+              المدة المتوقعة للدورة الكاملة: ~{formatDuration(genTotalCycleSec)}
+              {!isQRPaused && ` (المتبقي في الدورة الحالية: ~${formatDuration(genRemainingCycleSec)})`}
+            </div>
+
+            <div className="p-4 bg-white rounded-2xl inline-block shadow-xl">
+              <QRCodeSVG
+                value={currentFrame.value}
+                size={300}
+                level="L"
+              />
+            </div>
+
+            {genParts.length > 1 && (
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2 max-w-xl">
+                {genParts.map((part) => {
+                  const isActive = currentFrame.partKey === part.partKey;
+                  return (
+                    <button
+                      key={part.partKey}
+                      onClick={() => setChunkIdx(part.startFrameIndex)}
+                      title="الانتقال إلى هذا القسم"
+                      className={`px-2.5 py-1 rounded-lg text-xs border transition-all ${
+                        isActive
+                          ? 'bg-emerald-500 text-slate-900 border-emerald-400 font-bold'
+                          : 'bg-slate-900/60 text-emerald-200/70 border-emerald-500/20 hover:border-emerald-500/40'
+                      }`}
+                    >
+                      {part.label} ({part.totalChunks})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             <div className="mt-6 flex flex-wrap items-center justify-center gap-4">
               <button
                 onClick={() => setIsQRPaused(!isQRPaused)}
@@ -540,7 +1100,7 @@ export default function SyncPanel({
                 {isQRPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
                 {isQRPaused ? 'استئناف العرض' : 'إيقاف مؤقت'}
               </button>
-              <button 
+              <button
                 onClick={() => setIsGeneratingQR(false)}
                 className="px-4 py-2 text-sm text-slate-400 hover:text-white transition-colors"
               >
