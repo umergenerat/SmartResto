@@ -173,7 +173,7 @@ export default function SyncPanel({
     if (isGeneratingQR && qrChunks.length > 0) {
       interval = setInterval(() => {
         setChunkIdx((prev) => (prev + 1) % qrChunks.length);
-      }, 400); // 400ms allows camera enough time to grab each frame securely
+      }, 250); // 250ms interval for faster QR display
     }
     return () => clearInterval(interval);
   }, [isGeneratingQR, qrChunks]);
@@ -187,7 +187,7 @@ export default function SyncPanel({
     const startScanner = async () => {
       try {
         html5QrCode = new Html5Qrcode("qr-reader");
-        const config = { fps: 15, qrbox: { width: 250, height: 250 } };
+        const config = { fps: 30, qrbox: { width: 250, height: 250 } };
         
         let isDone = false;
         const onScanSuccess = (text: string) => {
