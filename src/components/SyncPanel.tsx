@@ -1,8 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Download, Upload, Copy, Check, RefreshCw, Smartphone, QrCode, Scan } from 'lucide-react';
+import { Download, Upload, Copy, Check, RefreshCw, Smartphone, QrCode, Scan, Pause, Play, RotateCcw } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { Meal, Beneficiaries, ScheduleMode, ReferenceIngredient, ApiSettings, ArchivedEvaluation } from '../types';
+
+const QR_SCAN_STORAGE_KEY = 'smartresto_qr_scan_state';
 
 interface SyncPanelProps {
   mode: ScheduleMode; setMode: (m: ScheduleMode) => void;
@@ -28,13 +30,53 @@ export default function SyncPanel({
 
   // QR Sync State
   const [isGeneratingQR, setIsGeneratingQR] = useState(false);
+  const [isQRPaused, setIsQRPaused] = useState(false);
   const [qrChunks, setQrChunks] = useState<string[]>([]);
   const [chunkIdx, setChunkIdx] = useState(0);
 
   const [isScanningQR, setIsScanningQR] = useState(false);
   const [scanProgress, setScanProgress] = useState({ current: 0, total: 0 });
-  const scannedChunksRef = useRef<string[]>([]);
+  const scannedChunksRef = useRef<(string | null)[]>([]);
   const totalChunksRef = useRef<number>(0);
+
+  // Restore saved partial QR scan progress on mount
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(QR_SCAN_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed.total === 'number' && Array.isArray(parsed.chunks) && parsed.chunks.length === parsed.total) {
+          totalChunksRef.current = parsed.total;
+          scannedChunksRef.current = parsed.chunks;
+          const currentCount = parsed.chunks.filter(Boolean).length;
+          if (currentCount > 0 && currentCount < parsed.total) {
+            setScanProgress({ current: currentCount, total: parsed.total });
+          } else {
+            localStorage.removeItem(QR_SCAN_STORAGE_KEY);
+            totalChunksRef.current = 0;
+            scannedChunksRef.current = [];
+          }
+        }
+      }
+    } catch (e) {
+      localStorage.removeItem(QR_SCAN_STORAGE_KEY);
+    }
+  }, []);
+
+  const saveScanProgress = (total: number, chunks: (string | null)[]) => {
+    try {
+      localStorage.setItem(QR_SCAN_STORAGE_KEY, JSON.stringify({ total, chunks }));
+    } catch (e) {}
+  };
+
+  const clearScanProgress = () => {
+    scannedChunksRef.current = [];
+    totalChunksRef.current = 0;
+    setScanProgress({ current: 0, total: 0 });
+    try {
+      localStorage.removeItem(QR_SCAN_STORAGE_KEY);
+    } catch (e) {}
+  };
   
   // Audio for feedback
   const beep = () => {
@@ -164,19 +206,20 @@ export default function SyncPanel({
     }
     setQrChunks(chunks);
     setChunkIdx(0);
+    setIsQRPaused(false);
     setIsGeneratingQR(true);
     setMsg('');
   };
 
   useEffect(() => {
     let interval: any;
-    if (isGeneratingQR && qrChunks.length > 0) {
+    if (isGeneratingQR && !isQRPaused && qrChunks.length > 0) {
       interval = setInterval(() => {
         setChunkIdx((prev) => (prev + 1) % qrChunks.length);
       }, 250); // 250ms interval for faster QR display
     }
     return () => clearInterval(interval);
-  }, [isGeneratingQR, qrChunks]);
+  }, [isGeneratingQR, isQRPaused, qrChunks]);
 
 
   // --- QR Scanner Logic ---
@@ -200,13 +243,14 @@ export default function SyncPanel({
               const n = parseInt(header[1], 10);
               const dataPart = parts.slice(1).join('|');
               
-              if (totalChunksRef.current === 0) {
+              if (totalChunksRef.current === 0 || totalChunksRef.current !== n) {
                 totalChunksRef.current = n;
                 scannedChunksRef.current = new Array(n).fill(null);
               }
               
               if (m > 0 && m <= n && !scannedChunksRef.current[m - 1]) {
                 scannedChunksRef.current[m - 1] = dataPart;
+                saveScanProgress(n, scannedChunksRef.current);
                 const currentCount = scannedChunksRef.current.filter(Boolean).length;
                 setScanProgress({ current: currentCount, total: n });
                 beep(); // feedback beep on new chunk
@@ -233,8 +277,10 @@ export default function SyncPanel({
                         loadData(data);
                       }
                       
+                      clearScanProgress();
                       if (isComponentMounted) setMsg('تم مسح واستيراد البيانات عبر QR بنجاح!');
                     } catch(err) {
+                      clearScanProgress();
                       if (isComponentMounted) setMsg('حدث خطأ في تجميع أو معالجة بيانات الـ QR.');
                     }
                   };
@@ -280,9 +326,6 @@ export default function SyncPanel({
     };
 
     if (isScanningQR) {
-      scannedChunksRef.current = [];
-      totalChunksRef.current = 0;
-      setScanProgress({ current: 0, total: 0 });
       setMsg('');
       
       // Delay start slightly to ensure DOM element is ready
@@ -333,6 +376,19 @@ export default function SyncPanel({
               توليد رمز QR (سريع ومتسلسل)
             </button>
 
+            {!isGeneratingQR && qrChunks.length > 0 && (
+              <button
+                onClick={() => {
+                  setIsQRPaused(false);
+                  setIsGeneratingQR(true);
+                }}
+                className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 rounded-xl transition-all font-medium text-sm"
+              >
+                <Play className="w-4 h-4" />
+                استئناف عرض QR (من الجزء {chunkIdx + 1} من {qrChunks.length})
+              </button>
+            )}
+
             <button
               onClick={handleExportFile}
               className="w-full flex items-center justify-center gap-3 py-3 px-4 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-100 rounded-xl transition-all font-medium text-sm mt-4"
@@ -358,9 +414,32 @@ export default function SyncPanel({
               onClick={() => setIsScanningQR(!isScanningQR)}
               className="w-full flex items-center justify-center gap-3 py-3 px-4 bg-blue-500 hover:bg-blue-400 text-slate-900 rounded-xl transition-all font-bold text-sm shadow-[0_0_20px_rgba(59,130,246,0.3)] hover:shadow-[0_0_30px_rgba(59,130,246,0.5)]"
             >
-              {isScanningQR ? <Check className="w-5 h-5" /> : <Scan className="w-5 h-5" />}
-              {isScanningQR ? 'إيقاف المسح' : 'مسح رمز QR'}
+              {isScanningQR ? (
+                <Pause className="w-5 h-5" />
+              ) : scanProgress.total > 0 && scanProgress.current > 0 && scanProgress.current < scanProgress.total ? (
+                <Play className="w-5 h-5" />
+              ) : (
+                <Scan className="w-5 h-5" />
+              )}
+              {isScanningQR
+                ? 'إيقاف مؤقت للمسح'
+                : scanProgress.total > 0 && scanProgress.current > 0 && scanProgress.current < scanProgress.total
+                  ? `استئناف مسح QR (${scanProgress.current} من ${scanProgress.total})`
+                  : 'مسح رمز QR'}
             </button>
+
+            {!isScanningQR && scanProgress.total > 0 && scanProgress.current > 0 && scanProgress.current < scanProgress.total && (
+              <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/30 flex items-center justify-between gap-2 text-xs text-blue-200">
+                <span>تم حفظ {scanProgress.current} من {scanProgress.total} أجزاء للمزامنة</span>
+                <button
+                  onClick={clearScanProgress}
+                  className="flex items-center gap-1 text-red-300 hover:text-red-200 transition-colors font-medium shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  إلغاء والبدء من جديد
+                </button>
+              </div>
+            )}
 
             <div className="relative mt-4">
               <input
@@ -416,6 +495,24 @@ export default function SyncPanel({
               </p>
             )}
             <div id="qr-reader" className="mx-auto rounded-xl overflow-hidden w-full max-w-sm bg-black" style={{ minHeight: '300px' }} />
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-4">
+              <button
+                onClick={() => setIsScanningQR(false)}
+                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-blue-200 text-sm transition-colors"
+              >
+                <Pause className="w-4 h-4" />
+                إيقاف مؤقت (حفظ التقدم)
+              </button>
+              {scanProgress.current > 0 && (
+                <button
+                  onClick={clearScanProgress}
+                  className="flex items-center gap-2 px-4 py-2 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-300 text-sm transition-colors"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  إعادة البدء من الصفر
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -424,7 +521,9 @@ export default function SyncPanel({
           <div className="mt-8 p-6 glass-card border border-emerald-500/30 rounded-2xl text-center flex flex-col items-center">
             <h3 className="text-lg font-bold text-emerald-300 mb-2">امسح الرمز من الجهاز الآخر</h3>
             <p className="text-sm text-emerald-200/70 mb-6">
-              يتم عرض الرموز بشكل متتابع سريع (الجزء {chunkIdx + 1} من {qrChunks.length}). دع الكاميرا تمسح باستمرار.
+              {isQRPaused
+                ? `متوقف مؤقتاً عند الجزء ${chunkIdx + 1} من ${qrChunks.length}.`
+                : `يتم عرض الرموز بشكل متتابع سريع (الجزء ${chunkIdx + 1} من ${qrChunks.length}). دع الكاميرا تمسح باستمرار.`}
             </p>
             <div className="p-4 bg-white rounded-2xl inline-block shadow-xl">
               <QRCodeSVG 
@@ -433,12 +532,21 @@ export default function SyncPanel({
                 level="L" // L is low error correction for smaller simpler QR codes (faster scanning)
               />
             </div>
-            <button 
-              onClick={() => setIsGeneratingQR(false)}
-              className="mt-6 text-sm text-slate-400 hover:text-white transition-colors"
-            >
-              إلغاء وإخفاء
-            </button>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-4">
+              <button
+                onClick={() => setIsQRPaused(!isQRPaused)}
+                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/30 text-emerald-200 text-sm transition-colors"
+              >
+                {isQRPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                {isQRPaused ? 'استئناف العرض' : 'إيقاف مؤقت'}
+              </button>
+              <button 
+                onClick={() => setIsGeneratingQR(false)}
+                className="px-4 py-2 text-sm text-slate-400 hover:text-white transition-colors"
+              >
+                إخفاء (مع حفظ الموضع)
+              </button>
+            </div>
           </div>
         )}
 
