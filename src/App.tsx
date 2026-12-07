@@ -9,6 +9,14 @@ import ResultsPanel from './components/ResultsPanel';
 import EvaluationPanel from './components/EvaluationPanel';
 import SyncPanel from './components/SyncPanel';
 import CalculatorPanel from './components/CalculatorPanel';
+import {
+  idbGet,
+  persistDataSlice,
+  shouldHydrateFromIdb,
+  getPendingScanSummary,
+  PendingScanSummary,
+  SCAN_UPDATED_EVENT
+} from './lib/syncStorage';
 
 // ─── Utility helpers (exported so components can import them) ───────────────
 
@@ -87,7 +95,12 @@ type Tab = 'dashboard' | 'config' | 'menu' | 'results' | 'calculator' | 'evaluat
 
 export default function App() {
   // ── Persisted state ────────────────────────────────────────────────────────
-  const [activeTab, setActiveTab] = useState<Tab>('dashboard');
+  const [pendingScan, setPendingScan] = useState<PendingScanSummary | null>(() => getPendingScanSummary());
+  const [activeTab, setActiveTab] = useState<Tab>(() => (getPendingScanSummary() ? 'sync' : 'dashboard'));
+  const [idbHydrated, setIdbHydrated] = useState<boolean>(() => {
+    const keys = ['mode', 'beneficiaries', 'meals', 'refIngredients', 'apiSettings', 'archivedEvaluations'];
+    return !keys.some(shouldHydrateFromIdb);
+  });
 
   const [mode, setMode] = useState<ScheduleMode>(() => {
     try { const s = localStorage.getItem('mode'); return s ? JSON.parse(s) : 'normal'; } catch { return 'normal'; }
@@ -120,14 +133,62 @@ export default function App() {
     } catch { return []; }
   });
 
+  // Hydrate any oversized/missing slices from IndexedDB backup before persisting
   React.useEffect(() => {
-    localStorage.setItem('mode', JSON.stringify(mode));
-    localStorage.setItem('beneficiaries', JSON.stringify(beneficiaries));
-    localStorage.setItem('meals', JSON.stringify(meals));
-    localStorage.setItem('refIngredients', JSON.stringify(referenceIngredients));
-    localStorage.setItem('apiSettings', JSON.stringify(apiSettings));
-    localStorage.setItem('archivedEvaluations', JSON.stringify(archivedEvaluations));
-  }, [mode, beneficiaries, meals, referenceIngredients, apiSettings, archivedEvaluations]);
+    let active = true;
+    const hydrate = async () => {
+      if (shouldHydrateFromIdb('mode')) {
+        const v = await idbGet<ScheduleMode>('mode');
+        if (active && v) setMode(v);
+      }
+      if (shouldHydrateFromIdb('beneficiaries')) {
+        const v = await idbGet<Beneficiaries>('beneficiaries');
+        if (active && v) setBeneficiaries(v);
+      }
+      if (shouldHydrateFromIdb('meals')) {
+        const v = await idbGet<Meal[]>('meals');
+        if (active && Array.isArray(v)) setMeals(v);
+      }
+      if (shouldHydrateFromIdb('refIngredients')) {
+        const v = await idbGet<ReferenceIngredient[]>('refIngredients');
+        if (active && Array.isArray(v) && v.length > 0) setReferenceIngredients(v);
+      }
+      if (shouldHydrateFromIdb('apiSettings')) {
+        const v = await idbGet<ApiSettings>('apiSettings');
+        if (active && v) setApiSettings(v);
+      }
+      if (shouldHydrateFromIdb('archivedEvaluations')) {
+        const v = await idbGet<ArchivedEvaluation[]>('archivedEvaluations');
+        if (active && Array.isArray(v)) setArchivedEvaluations(v);
+      }
+      if (active) setIdbHydrated(true);
+    };
+    if (!idbHydrated) {
+      void hydrate();
+    }
+    return () => { active = false; };
+  }, [idbHydrated]);
+
+  // Keep pending QR scan banner synced across tabs/windows
+  React.useEffect(() => {
+    const refresh = () => setPendingScan(getPendingScanSummary());
+    window.addEventListener(SCAN_UPDATED_EVENT, refresh);
+    window.addEventListener('storage', refresh);
+    return () => {
+      window.removeEventListener(SCAN_UPDATED_EVENT, refresh);
+      window.removeEventListener('storage', refresh);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!idbHydrated) return;
+    persistDataSlice('mode', mode);
+    persistDataSlice('beneficiaries', beneficiaries);
+    persistDataSlice('meals', meals);
+    persistDataSlice('refIngredients', referenceIngredients);
+    persistDataSlice('apiSettings', apiSettings);
+    persistDataSlice('archivedEvaluations', archivedEvaluations);
+  }, [idbHydrated, mode, beneficiaries, meals, referenceIngredients, apiSettings, archivedEvaluations]);
 
   // ── UI state ───────────────────────────────────────────────────────────────
   const [filterDay, setFilterDay] = useState<DayOfWeek | 'all'>('all');
@@ -352,6 +413,23 @@ export default function App() {
       />
 
       <main className="flex-1 overflow-y-auto p-4 md:p-8 max-h-screen">
+        {activeTab !== 'sync' && pendingScan && (
+          <div className="mb-6 max-w-4xl mx-auto p-4 rounded-2xl bg-blue-500/15 border border-blue-500/40 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-sm text-blue-100">
+              <span className="font-bold text-blue-300">يوجد مسح QR متوقف مؤقتاً ({pendingScan.percent}%): </span>
+              <span>
+                تم حفظ {pendingScan.capturedFrames} من {pendingScan.totalFrames} رمز ({pendingScan.loadedParts} من {pendingScan.totalParts} أجزاء محملة).
+              </span>
+            </div>
+            <button
+              onClick={() => setActiveTab('sync')}
+              className="px-4 py-2 rounded-xl bg-blue-500 hover:bg-blue-400 text-slate-900 font-bold text-xs transition-colors shrink-0"
+            >
+              الانتقال لاستئناف المسح
+            </button>
+          </div>
+        )}
+
         {activeTab === 'dashboard' && (
           <Dashboard
             meals={meals}

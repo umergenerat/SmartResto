@@ -18,8 +18,20 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { Meal, Beneficiaries, ScheduleMode, ReferenceIngredient, ApiSettings, ArchivedEvaluation } from '../types';
+import {
+  QR_SCAN_STORAGE_KEY,
+  QR_GEN_STORAGE_KEY,
+  ScannedPartState,
+  ScanSessionState,
+  idbGet,
+  idbSet,
+  idbRemove,
+  persistDataSlice,
+  getSessionParts,
+  getCapturedFramesCount,
+  notifyScanSessionUpdated
+} from '../lib/syncStorage';
 
-const QR_SCAN_STORAGE_KEY = 'smartresto_qr_scan_state_v2';
 const LEGACY_QR_SCAN_STORAGE_KEY = 'smartresto_qr_scan_state';
 const QR_INTERVAL_MS = 250;
 const CHUNK_SIZE = 250;
@@ -51,24 +63,21 @@ interface GenPartSummary {
   startFrameIndex: number;
 }
 
-interface ScannedPartState {
-  partKey: string;
-  partIndex: number;
-  totalChunks: number;
-  chunks: (string | null)[];
-  loaded: boolean;
-}
-
-interface ScanSessionState {
-  sid: string;
-  totalParts: number;
-  totalFrames: number;
-  parts: Record<string, ScannedPartState>;
-  emaMsPerFrame: number;
-}
-
-function getSessionParts(session: ScanSessionState): ScannedPartState[] {
-  return Object.keys(session.parts).map(key => session.parts[key]);
+function computeSyncSessionId(parts: { partKey: string; chunks: string[] }[]): string {
+  let hash = 0x811c9dc5;
+  for (const p of parts) {
+    for (let i = 0; i < p.partKey.length; i++) {
+      hash ^= p.partKey.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    for (const ch of p.chunks) {
+      for (let i = 0; i < ch.length; i++) {
+        hash ^= ch.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+      }
+    }
+  }
+  return (hash >>> 0).toString(36).slice(0, 6).padStart(4, '0');
 }
 
 function mergeById<T extends { id: string }>(existing: T[], incoming: T[]): T[] {
@@ -174,13 +183,40 @@ export default function SyncPanel({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [pasteData, setPasteData] = useState('');
 
-  // QR Generator State
+  // QR Generator State (restored from sessionStorage if switching tabs)
   const [isGeneratingQR, setIsGeneratingQR] = useState(false);
   const [isPreparingQR, setIsPreparingQR] = useState(false);
   const [isQRPaused, setIsQRPaused] = useState(false);
-  const [qrFrames, setQrFrames] = useState<QrFrame[]>([]);
-  const [genParts, setGenParts] = useState<GenPartSummary[]>([]);
-  const [chunkIdx, setChunkIdx] = useState(0);
+  const [qrFrames, setQrFrames] = useState<QrFrame[]>(() => {
+    try {
+      const saved = sessionStorage.getItem(QR_GEN_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return Array.isArray(parsed?.frames) ? parsed.frames : [];
+      }
+    } catch {}
+    return [];
+  });
+  const [genParts, setGenParts] = useState<GenPartSummary[]>(() => {
+    try {
+      const saved = sessionStorage.getItem(QR_GEN_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return Array.isArray(parsed?.parts) ? parsed.parts : [];
+      }
+    } catch {}
+    return [];
+  });
+  const [chunkIdx, setChunkIdx] = useState<number>(() => {
+    try {
+      const saved = sessionStorage.getItem(QR_GEN_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return typeof parsed?.chunkIdx === 'number' ? parsed.chunkIdx : 0;
+      }
+    } catch {}
+    return 0;
+  });
 
   // QR Scanner State (Sectioned + Legacy support)
   const [isScanningQR, setIsScanningQR] = useState(false);
@@ -195,40 +231,37 @@ export default function SyncPanel({
   const lastFrameTimeRef = useRef<number>(0);
   const sessionCapturedRef = useRef<number>(0);
   const pendingApplyRef = useRef<Promise<void>[]>([]);
+  const processingPartsRef = useRef<Set<string>>(new Set());
 
-  // Restore saved partial QR scan progress on mount
+  // Live refs for immediate durable writes inside async QR callbacks
+  const mealsRef = useRef<Meal[]>(meals);
+  const refIngredientsRef = useRef<ReferenceIngredient[]>(referenceIngredients);
+  const archivedEvalRef = useRef<ArchivedEvaluation[]>(archivedEvaluations);
+
+  useEffect(() => { mealsRef.current = meals; }, [meals]);
+  useEffect(() => { refIngredientsRef.current = referenceIngredients; }, [referenceIngredients]);
+  useEffect(() => { archivedEvalRef.current = archivedEvaluations; }, [archivedEvaluations]);
+
+  // Persist generator broadcast state in sessionStorage so tab switches don't lose position
   useEffect(() => {
-    try {
-      localStorage.removeItem(LEGACY_QR_SCAN_STORAGE_KEY);
-      const saved = localStorage.getItem(QR_SCAN_STORAGE_KEY);
-      if (saved) {
-        const parsed: ScanSessionState = JSON.parse(saved);
-        if (parsed && parsed.sid && parsed.totalParts > 0 && parsed.totalFrames > 0 && parsed.parts) {
-          const partsList = getSessionParts(parsed);
-          const captured = partsList.reduce(
-            (sum, p) => sum + p.chunks.filter(Boolean).length,
-            0
-          );
-          const loadedCount = partsList.filter(p => p.loaded).length;
-          if (captured > 0 && loadedCount < parsed.totalParts) {
-            scanSessionRef.current = parsed;
-            setScanSession(parsed);
-          } else {
-            localStorage.removeItem(QR_SCAN_STORAGE_KEY);
-          }
-        }
-      }
-    } catch {
-      localStorage.removeItem(QR_SCAN_STORAGE_KEY);
+    if (qrFrames.length > 0) {
+      try {
+        sessionStorage.setItem(
+          QR_GEN_STORAGE_KEY,
+          JSON.stringify({ frames: qrFrames, parts: genParts, chunkIdx })
+        );
+      } catch {}
     }
-  }, []);
+  }, [qrFrames, genParts, chunkIdx]);
 
   const saveScanSession = (session: ScanSessionState) => {
     try {
       localStorage.setItem(QR_SCAN_STORAGE_KEY, JSON.stringify(session));
     } catch {
-      // ignore storage quota errors
+      // Fallback safely to IndexedDB when localStorage is tight
     }
+    void idbSet(QR_SCAN_STORAGE_KEY, session);
+    notifyScanSessionUpdated();
   };
 
   const clearScanProgress = () => {
@@ -236,6 +269,7 @@ export default function SyncPanel({
     legacyChunksRef.current = [];
     legacyTotalRef.current = 0;
     pendingApplyRef.current = [];
+    processingPartsRef.current.clear();
     sessionCapturedRef.current = 0;
     lastFrameTimeRef.current = Date.now();
     setScanSession(null);
@@ -244,7 +278,173 @@ export default function SyncPanel({
     try {
       localStorage.removeItem(QR_SCAN_STORAGE_KEY);
     } catch {}
+    void idbRemove(QR_SCAN_STORAGE_KEY);
+    notifyScanSessionUpdated();
   };
+
+  const applyPartData = async (partKey: string, joinedPayload: string) => {
+    const payload = await decompressPayload(joinedPayload);
+
+    if (partKey === 'cfg') {
+      if (payload.mode) {
+        setMode(payload.mode);
+        persistDataSlice('mode', payload.mode);
+      }
+      if (payload.beneficiaries) {
+        setBeneficiaries(payload.beneficiaries);
+        persistDataSlice('beneficiaries', payload.beneficiaries);
+      }
+      if (payload.apiSettings) {
+        setApiSettings(payload.apiSettings);
+        persistDataSlice('apiSettings', payload.apiSettings);
+      }
+    } else if (partKey === 'ref') {
+      if (Array.isArray(payload)) {
+        refIngredientsRef.current = payload;
+        setReferenceIngredients(payload);
+        persistDataSlice('refIngredients', payload);
+      }
+    } else if (partKey.startsWith('ref:')) {
+      if (Array.isArray(payload)) {
+        const merged = mergeById(refIngredientsRef.current, payload);
+        refIngredientsRef.current = merged;
+        setReferenceIngredients(merged);
+        persistDataSlice('refIngredients', merged);
+      }
+    } else if (partKey === 'meals') {
+      if (Array.isArray(payload)) {
+        mealsRef.current = payload;
+        setMeals(payload);
+        persistDataSlice('meals', payload);
+      }
+    } else if (partKey.startsWith('meals:')) {
+      if (Array.isArray(payload)) {
+        const merged = mergeById(mealsRef.current, payload);
+        mealsRef.current = merged;
+        setMeals(merged);
+        persistDataSlice('meals', merged);
+      }
+    } else if (partKey === 'eval') {
+      if (Array.isArray(payload)) {
+        archivedEvalRef.current = payload;
+        setArchivedEvaluations(payload);
+        persistDataSlice('archivedEvaluations', payload);
+      }
+    } else if (partKey.startsWith('eval:')) {
+      if (Array.isArray(payload)) {
+        const merged = mergeById(archivedEvalRef.current, payload);
+        archivedEvalRef.current = merged;
+        setArchivedEvaluations(merged);
+        persistDataSlice('archivedEvaluations', merged);
+      }
+    }
+  };
+
+  // Restore saved partial QR scan progress on mount (localStorage -> IndexedDB fallback)
+  // and recover any part that finished scanning right before an accidental exit
+  useEffect(() => {
+    let mounted = true;
+    const restoreSession = async () => {
+      try {
+        localStorage.removeItem(LEGACY_QR_SCAN_STORAGE_KEY);
+        let parsed: ScanSessionState | null = null;
+
+        try {
+          const saved = localStorage.getItem(QR_SCAN_STORAGE_KEY);
+          if (saved) parsed = JSON.parse(saved);
+        } catch {}
+
+        if (!parsed) {
+          parsed = await idbGet<ScanSessionState>(QR_SCAN_STORAGE_KEY);
+        }
+
+        if (!mounted || !parsed || !parsed.sid || parsed.totalParts <= 0 || parsed.totalFrames <= 0 || !parsed.parts) {
+          return;
+        }
+
+        const partsList = getSessionParts(parsed);
+        const captured = getCapturedFramesCount(parsed);
+        let loadedCount = partsList.filter(p => p.loaded).length;
+
+        if (captured > 0 && loadedCount < parsed.totalParts) {
+          scanSessionRef.current = parsed;
+          setScanSession(parsed);
+
+          // Recover any complete-but-not-yet-applied parts if app closed mid-apply
+          const unappliedCompleteParts = partsList.filter(
+            p => !p.loaded && p.chunks.length === p.totalChunks && p.chunks.every(Boolean)
+          );
+          if (unappliedCompleteParts.length > 0) {
+            let nextSession = parsed;
+            for (const p of unappliedCompleteParts) {
+              try {
+                await applyPartData(p.partKey, p.chunks.join(''));
+                nextSession = {
+                  ...nextSession,
+                  parts: {
+                    ...nextSession.parts,
+                    [p.partKey]: { ...p, loaded: true, chunks: [] }
+                  }
+                };
+              } catch (e) {
+                console.error('Failed to recover part:', p.partKey, e);
+              }
+            }
+            if (!mounted) return;
+            loadedCount = getSessionParts(nextSession).filter(p => p.loaded).length;
+            if (loadedCount >= nextSession.totalParts) {
+              clearScanProgress();
+              setMsg('تم استكمال وحفظ جميع أجزاء البيانات بنجاح!');
+            } else {
+              scanSessionRef.current = nextSession;
+              saveScanSession(nextSession);
+              setScanSession(nextSession);
+            }
+          }
+        } else {
+          try { localStorage.removeItem(QR_SCAN_STORAGE_KEY); } catch {}
+          void idbRemove(QR_SCAN_STORAGE_KEY);
+          notifyScanSessionUpdated();
+        }
+      } catch {
+        try { localStorage.removeItem(QR_SCAN_STORAGE_KEY); } catch {}
+      }
+    };
+
+    void restoreSession();
+    return () => { mounted = false; };
+  }, []);
+
+  // Protect against accidental app exit / backgrounding during scanning
+  useEffect(() => {
+    const flushSession = () => {
+      if (scanSessionRef.current) {
+        try {
+          localStorage.setItem(QR_SCAN_STORAGE_KEY, JSON.stringify(scanSessionRef.current));
+        } catch {}
+        void idbSet(QR_SCAN_STORAGE_KEY, scanSessionRef.current);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushSession();
+        if (isScanningQR) {
+          setIsScanningQR(false);
+          setMsg('تم إيقاف الكاميرا مؤقتاً عند مغادرة التطبيق مع حفظ جميع البيانات التي تمت مزامنتها. اضغط "استئناف مسح QR" للمتابعة.');
+        }
+      }
+    };
+
+    window.addEventListener('pagehide', flushSession);
+    window.addEventListener('beforeunload', flushSession);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushSession);
+      window.removeEventListener('beforeunload', flushSession);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [isScanningQR]);
 
   // Audio for feedback
   const beep = (freq = 800, duration = 0.08) => {
@@ -300,39 +500,32 @@ export default function SyncPanel({
   };
 
   const loadData = (data: any) => {
-    if (data.mode) setMode(data.mode);
-    if (data.beneficiaries) setBeneficiaries(data.beneficiaries);
-    if (data.meals) setMeals(data.meals);
-    if (data.referenceIngredients) setReferenceIngredients(data.referenceIngredients);
-    if (data.apiSettings) setApiSettings(data.apiSettings);
-    if (data.archivedEvaluations) setArchivedEvaluations(data.archivedEvaluations);
-  };
-
-  const applyPartData = async (partKey: string, joinedPayload: string) => {
-    const payload = await decompressPayload(joinedPayload);
-
-    if (partKey === 'cfg') {
-      if (payload.mode) setMode(payload.mode);
-      if (payload.beneficiaries) setBeneficiaries(payload.beneficiaries);
-      if (payload.apiSettings) setApiSettings(payload.apiSettings);
-    } else if (partKey === 'ref') {
-      if (Array.isArray(payload)) setReferenceIngredients(payload);
-    } else if (partKey.startsWith('ref:')) {
-      if (Array.isArray(payload)) {
-        setReferenceIngredients(prev => mergeById(prev, payload));
-      }
-    } else if (partKey === 'meals') {
-      if (Array.isArray(payload)) setMeals(payload);
-    } else if (partKey.startsWith('meals:')) {
-      if (Array.isArray(payload)) {
-        setMeals(prev => mergeById(prev, payload));
-      }
-    } else if (partKey === 'eval') {
-      if (Array.isArray(payload)) setArchivedEvaluations(payload);
-    } else if (partKey.startsWith('eval:')) {
-      if (Array.isArray(payload)) {
-        setArchivedEvaluations(prev => mergeById(prev, payload));
-      }
+    if (data.mode) {
+      setMode(data.mode);
+      persistDataSlice('mode', data.mode);
+    }
+    if (data.beneficiaries) {
+      setBeneficiaries(data.beneficiaries);
+      persistDataSlice('beneficiaries', data.beneficiaries);
+    }
+    if (data.meals) {
+      mealsRef.current = data.meals;
+      setMeals(data.meals);
+      persistDataSlice('meals', data.meals);
+    }
+    if (data.referenceIngredients) {
+      refIngredientsRef.current = data.referenceIngredients;
+      setReferenceIngredients(data.referenceIngredients);
+      persistDataSlice('refIngredients', data.referenceIngredients);
+    }
+    if (data.apiSettings) {
+      setApiSettings(data.apiSettings);
+      persistDataSlice('apiSettings', data.apiSettings);
+    }
+    if (data.archivedEvaluations) {
+      archivedEvalRef.current = data.archivedEvaluations;
+      setArchivedEvaluations(data.archivedEvaluations);
+      persistDataSlice('archivedEvaluations', data.archivedEvaluations);
     }
   };
 
@@ -456,7 +649,7 @@ export default function SyncPanel({
         })
       );
 
-      const sid = Math.random().toString(36).slice(2, 6);
+      const sid = computeSyncSessionId(encodedParts);
       const totalParts = encodedParts.length;
       const totalFrames = encodedParts.reduce((sum, p) => sum + p.cTotal, 0);
 
@@ -591,6 +784,7 @@ export default function SyncPanel({
                 emaMsPerFrame: DEFAULT_FRAME_MS
               };
               pendingApplyRef.current = [];
+              processingPartsRef.current.clear();
             }
 
             const existingPart = session.parts[partKey];
@@ -604,7 +798,7 @@ export default function SyncPanel({
                   loaded: false
                 };
 
-            if (part.loaded || part.chunks[cIdx - 1]) {
+            if (part.loaded || processingPartsRef.current.has(partKey) || part.chunks[cIdx - 1]) {
               return;
             }
 
@@ -620,10 +814,7 @@ export default function SyncPanel({
             sessionCapturedRef.current += 1;
 
             part.chunks[cIdx - 1] = chunkData;
-            const partComplete = part.chunks.every(Boolean);
-            if (partComplete) {
-              part.loaded = true;
-            }
+            const partComplete = part.chunks.length === part.totalChunks && part.chunks.every(Boolean);
 
             const updatedSession: ScanSessionState = {
               ...session,
@@ -643,26 +834,46 @@ export default function SyncPanel({
             }
 
             if (partComplete) {
+              processingPartsRef.current.add(partKey);
               beep(1050, 0.12);
               const joined = part.chunks.join('');
               const applyPromise = applyPartData(partKey, joined)
                 .then(() => {
+                  const latest = scanSessionRef.current;
+                  if (!latest || latest.sid !== sid) return;
+                  const targetPart = latest.parts[partKey];
+                  if (!targetPart) return;
+
+                  const finalizedSession: ScanSessionState = {
+                    ...latest,
+                    parts: {
+                      ...latest.parts,
+                      [partKey]: { ...targetPart, loaded: true, chunks: [] }
+                    }
+                  };
+                  scanSessionRef.current = finalizedSession;
+                  saveScanSession(finalizedSession);
+
                   if (isComponentMounted) {
-                    setLastLoadedPartMsg(`تم تحميل "${getPartLabel(partKey)}" فوراً!`);
+                    setScanSession(finalizedSession);
+                    setLastLoadedPartMsg(`تم تحميل وحفظ "${getPartLabel(partKey)}" فوراً!`);
+                  }
+
+                  const loadedPartsCount = getSessionParts(finalizedSession).filter(p => p.loaded).length;
+                  if (loadedPartsCount >= finalizedSession.totalParts) {
+                    isDone = true;
+                    Promise.all(pendingApplyRef.current).then(() => {
+                      stopAndFinalize('تم مسح وتحميل جميع أجزاء البيانات بنجاح!', true);
+                    });
                   }
                 })
                 .catch((err) => {
                   console.error('Failed to apply part:', partKey, err);
+                })
+                .finally(() => {
+                  processingPartsRef.current.delete(partKey);
                 });
               pendingApplyRef.current.push(applyPromise);
-
-              const loadedPartsCount = getSessionParts(updatedSession).filter(p => p.loaded).length;
-              if (loadedPartsCount >= updatedSession.totalParts) {
-                isDone = true;
-                Promise.all(pendingApplyRef.current).then(() => {
-                  stopAndFinalize('تم مسح وتحميل جميع أجزاء البيانات بنجاح!', true);
-                });
-              }
             } else {
               beep(800, 0.07);
             }
@@ -764,7 +975,7 @@ export default function SyncPanel({
   // Derived Scan Metrics & ETA
   const scannedPartsList = scanSession ? getSessionParts(scanSession) : [];
   const capturedFramesCount = scanSession
-    ? scannedPartsList.reduce((sum, p) => sum + p.chunks.filter(Boolean).length, 0)
+    ? getCapturedFramesCount(scanSession)
     : legacyProgress.current;
   const totalFramesCount = scanSession ? scanSession.totalFrames : legacyProgress.total;
   const loadedPartsCount = scanSession
@@ -877,8 +1088,8 @@ export default function SyncPanel({
               <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/30 space-y-2 text-xs text-blue-200">
                 <div className="flex items-center justify-between gap-2">
                   <span>
-                    تقدم محفوظ: {capturedFramesCount}/{totalFramesCount} رمز ({scanPercent}%)
-                    {totalPartsCount > 0 && ` • تم تحميل ${loadedPartsCount} من ${totalPartsCount} أجزاء`}
+                    تقدم محفوظ بأمان: {capturedFramesCount}/{totalFramesCount} رمز ({scanPercent}%)
+                    {totalPartsCount > 0 && ` • تم تحميل وحفظ ${loadedPartsCount} من ${totalPartsCount} أجزاء`}
                   </span>
                   <button
                     onClick={clearScanProgress}
@@ -894,6 +1105,9 @@ export default function SyncPanel({
                     المدة المتوقعة للاستكمال: ~{formatDuration(scanEtaSeconds)}
                   </div>
                 )}
+                <p className="text-[11px] text-emerald-300/80">
+                  الأجزاء المكتملة والتقدم الحالي محفوظان تلقائياً ولن يضيعا حتى عند الخروج من التطبيق.
+                </p>
               </div>
             )}
 
@@ -983,10 +1197,10 @@ export default function SyncPanel({
             {/* Live Sectioned Parts Progress */}
             {sortedScannedParts.length > 0 && (
               <div className="mt-4 max-w-md mx-auto space-y-1.5">
-                <p className="text-xs text-slate-400 text-center mb-2">حالة تحميل أجزاء البيانات (يُحمّل كل جزء فور اكتماله):</p>
+                <p className="text-xs text-slate-400 text-center mb-2">حالة تحميل أجزاء البيانات (يُحمّل ويُحفظ كل جزء فوراً):</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {sortedScannedParts.map((part) => {
-                    const partCaptured = part.chunks.filter(Boolean).length;
+                    const partCaptured = part.loaded ? part.totalChunks : part.chunks.filter(Boolean).length;
                     return (
                       <div
                         key={part.partKey}
@@ -1000,7 +1214,7 @@ export default function SyncPanel({
                         {part.loaded ? (
                           <span className="flex items-center gap-1 shrink-0 font-bold">
                             <CheckCircle2 className="w-3.5 h-3.5" />
-                            تم التحميل
+                            تم التحميل والحفظ
                           </span>
                         ) : (
                           <span className="shrink-0 text-blue-300">
