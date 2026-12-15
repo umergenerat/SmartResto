@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { Meal, Beneficiaries, ScheduleMode, TotalsResult, DetailedResult, DayOfWeek, MealType, ReferenceIngredient, DishEvaluation, ApiSettings, ArchivedEvaluation } from './types';
-import { analyzeMenuDocument, analyzeDishImage, cleanApiKey } from './lib/gemini';
+import { analyzeMenuDocument, analyzeDishImage, cleanApiKey, prepareImageForGemini, PreparedImage } from './lib/gemini';
 import Sidebar from './components/Sidebar';
 import Dashboard from './components/Dashboard';
 import ConfigPanel from './components/ConfigPanel';
@@ -203,11 +203,13 @@ export default function App() {
 
   // ── Evaluation state ───────────────────────────────────────────────────────
   const [evalImage, setEvalImage] = useState<File | null>(null);
+  const [evalPreparedImage, setEvalPreparedImage] = useState<PreparedImage | null>(null);
   const [evalImagePreview, setEvalImagePreview] = useState<string | null>(null);
   const [evalReferenceMealId, setEvalReferenceMealId] = useState('');
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [evalResult, setEvalResult] = useState<DishEvaluation | null>(null);
   const [evalErrorMsg, setEvalErrorMsg] = useState('');
+  const evalPrepPromiseRef = useRef<Promise<PreparedImage | null> | null>(null);
 
   // ── AI handlers ────────────────────────────────────────────────────────────
 
@@ -239,31 +241,25 @@ export default function App() {
     }
   };
 
-  const compressImage = (file: File, maxWidth = 400): Promise<string> => {
+  const compressDataUrl = (dataUrl: string, maxWidth = 400): Promise<string> => {
     return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const dataUrl = event.target?.result as string;
-        const img = new Image();
-        img.onload = () => {
-          const canvas = document.createElement('canvas');
-          let width = img.width;
-          let height = img.height;
-          if (width > maxWidth) {
-            height = Math.round((height * maxWidth) / width);
-            width = maxWidth;
-          }
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx?.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', 0.6));
-        };
-        img.onerror = () => resolve(dataUrl || '');
-        img.src = dataUrl;
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        let width = img.width;
+        let height = img.height;
+        if (width > maxWidth) {
+          height = Math.round((height * maxWidth) / width);
+          width = maxWidth;
+        }
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx?.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', 0.6));
       };
-      reader.onerror = () => resolve('');
-      reader.readAsDataURL(file);
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
     });
   };
 
@@ -273,15 +269,39 @@ export default function App() {
     const isImageFile =
       file.type.startsWith('image/') ||
       /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
-    if (!isImageFile) { setEvalErrorMsg('الرجاء رفع صورة صالحة'); return; }
+    if (!isImageFile) {
+      setEvalErrorMsg('الرجاء رفع صورة صالحة');
+      e.target.value = '';
+      return;
+    }
+
     setEvalImage(file);
-    compressImage(file).then(preview => setEvalImagePreview(preview || null));
+    setEvalPreparedImage(null);
+    setEvalImagePreview(null);
     setEvalResult(null);
     setEvalErrorMsg('');
+
+    // Read and prepare the image ONCE immediately upon selection so stale OS file handles
+    // or tab switches cannot cause read failures later when starting evaluation.
+    const prepPromise = prepareImageForGemini(file)
+      .then(async (prepared) => {
+        setEvalPreparedImage(prepared);
+        const fullDataUrl = `data:${prepared.mimeType};base64,${prepared.data}`;
+        const thumb = await compressDataUrl(fullDataUrl, 400);
+        setEvalImagePreview(thumb || fullDataUrl);
+        return prepared;
+      })
+      .catch((err) => {
+        setEvalErrorMsg(err?.message || 'فشل في قراءة الصورة من الجهاز. أعد المحاولة.');
+        return null;
+      });
+
+    evalPrepPromiseRef.current = prepPromise;
+    e.target.value = '';
   };
 
   const executeEvaluation = async () => {
-    if (!evalImage) return;
+    if (!evalImage && !evalPreparedImage && !evalImagePreview) return;
     setIsEvaluating(true);
     setEvalErrorMsg('');
     setEvalResult(null);
@@ -291,8 +311,25 @@ export default function App() {
         if (apiSettings.useOpenModel) throw new Error('ميزة النماذج المفتوحة قيد التطوير. يرجى إدخال مفتاح Gemini API.');
         throw new Error('مفتاح API غير متوفر. يرجى إدخال مفتاح Gemini API في الإعدادات.');
       }
+
+      let payload: File | PreparedImage | null = evalPreparedImage;
+      if (!payload && evalPrepPromiseRef.current) {
+        payload = await evalPrepPromiseRef.current;
+      }
+      if (!payload && evalImagePreview && evalImagePreview.includes(',')) {
+        const commaIdx = evalImagePreview.indexOf(',');
+        payload = {
+          data: evalImagePreview.slice(commaIdx + 1),
+          mimeType: 'image/jpeg'
+        };
+      }
+      if (!payload) {
+        if (!evalImage) throw new Error('يرجى اختيار صورة الطبق أولاً.');
+        payload = evalImage;
+      }
+
       const refMeal = meals.find(m => m.id === evalReferenceMealId) || null;
-      const result = await analyzeDishImage(evalImage, refMeal, apiKey, setUploadMsg);
+      const result = await analyzeDishImage(payload, refMeal, apiKey, setUploadMsg);
       setEvalResult(result);
     } catch (err: any) {
       setEvalErrorMsg(err.message || 'حدث خطأ أثناء تحليل الصورة');
@@ -500,7 +537,7 @@ export default function App() {
           <EvaluationPanel
             meals={meals}
             evalImagePreview={evalImagePreview}
-            hasEvalImage={Boolean(evalImage)}
+            hasEvalImage={Boolean(evalImage || evalPreparedImage || evalImagePreview)}
             evalReferenceMealId={evalReferenceMealId}
             setEvalReferenceMealId={setEvalReferenceMealId}
             isEvaluating={isEvaluating}

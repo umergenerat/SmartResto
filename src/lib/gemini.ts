@@ -157,48 +157,82 @@ function inferImageMimeType(file: File): string {
   return 'image/jpeg';
 }
 
-function readFileAsBase64(file: File): Promise<{ data: string; mimeType: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      const commaIdx = result.indexOf(',');
-      if (commaIdx === -1) {
-        reject(new Error('تعذر قراءة بيانات الملف.'));
-        return;
-      }
-      resolve({
-        data: result.slice(commaIdx + 1),
-        mimeType: inferImageMimeType(file)
-      });
+export interface PreparedImage {
+  data: string;
+  mimeType: string;
+}
+
+async function readFileAsBase64(file: File): Promise<PreparedImage & { dataUrl: string }> {
+  const mimeType = inferImageMimeType(file);
+
+  // Attempt 1: FileReader.readAsDataURL
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        if (result.includes(',')) {
+          resolve(result);
+        } else {
+          reject(new Error('empty data URL'));
+        }
+      };
+      reader.onerror = () => reject(reader.error || new Error('FileReader error'));
+      reader.readAsDataURL(file);
+    });
+    const commaIdx = dataUrl.indexOf(',');
+    return {
+      dataUrl,
+      data: dataUrl.slice(commaIdx + 1),
+      mimeType
     };
-    reader.onerror = () => reject(new Error('فشل في قراءة الملف من الجهاز.'));
-    reader.readAsDataURL(file);
-  });
+  } catch (frErr: any) {
+    // Attempt 2: file.arrayBuffer() fallback for mobile WebViews / content:// URIs
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      const chunkSize = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+      }
+      const base64 = btoa(bin);
+      return {
+        dataUrl: `data:${mimeType};base64,${base64}`,
+        data: base64,
+        mimeType
+      };
+    } catch (abErr: any) {
+      const reason = frErr?.message || abErr?.message || '';
+      throw new Error(
+        `فشل في قراءة الملف من الجهاز${reason ? ` (${reason})` : ''}. أعد اختيار الصورة وحاول مباشرة.`
+      );
+    }
+  }
 }
 
 /**
- * Resizes and normalizes any browser-decodable image to a compact JPEG (<= 1280px),
- * guaranteeing a valid 'image/jpeg' MIME type and avoiding mobile payload timeouts.
+ * Reads the file immediately into memory, then resizes/normalizes it via canvas
+ * to a compact JPEG (<= 1280px) so it never depends on stale file handles later.
  */
-async function prepareImageForGemini(file: File): Promise<{ data: string; mimeType: string }> {
+export async function prepareImageForGemini(file: File): Promise<PreparedImage> {
+  const raw = await readFileAsBase64(file);
+
   if (typeof document === 'undefined' || typeof Image === 'undefined') {
-    return readFileAsBase64(file);
+    return { data: raw.data, mimeType: raw.mimeType };
   }
 
-  return new Promise((resolve, reject) => {
-    const objectUrl = URL.createObjectURL(file);
+  return new Promise((resolve) => {
     const img = new Image();
 
     img.onload = () => {
       try {
-        URL.revokeObjectURL(objectUrl);
         const maxDim = 1280;
         let width = img.naturalWidth || img.width;
         let height = img.naturalHeight || img.height;
 
         if (!width || !height) {
-          readFileAsBase64(file).then(resolve).catch(reject);
+          resolve({ data: raw.data, mimeType: raw.mimeType });
           return;
         }
 
@@ -217,7 +251,7 @@ async function prepareImageForGemini(file: File): Promise<{ data: string; mimeTy
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          readFileAsBase64(file).then(resolve).catch(reject);
+          resolve({ data: raw.data, mimeType: raw.mimeType });
           return;
         }
 
@@ -226,27 +260,26 @@ async function prepareImageForGemini(file: File): Promise<{ data: string; mimeTy
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
 
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
-        const commaIdx = dataUrl.indexOf(',');
+        const jpegUrl = canvas.toDataURL('image/jpeg', 0.86);
+        const commaIdx = jpegUrl.indexOf(',');
         if (commaIdx === -1) {
-          readFileAsBase64(file).then(resolve).catch(reject);
+          resolve({ data: raw.data, mimeType: raw.mimeType });
           return;
         }
         resolve({
-          data: dataUrl.slice(commaIdx + 1),
+          data: jpegUrl.slice(commaIdx + 1),
           mimeType: 'image/jpeg'
         });
       } catch {
-        readFileAsBase64(file).then(resolve).catch(reject);
+        resolve({ data: raw.data, mimeType: raw.mimeType });
       }
     };
 
     img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      readFileAsBase64(file).then(resolve).catch(reject);
+      resolve({ data: raw.data, mimeType: raw.mimeType });
     };
 
-    img.src = objectUrl;
+    img.src = raw.dataUrl;
   });
 }
 
@@ -466,7 +499,7 @@ export const analyzeMenuDocument = async (
 };
 
 export const analyzeDishImage = async (
-  file: File,
+  fileOrPrepared: File | PreparedImage,
   referenceMeal: Meal | null,
   rawApiKey: string,
   onProgress?: (msg: string) => void
@@ -476,8 +509,13 @@ export const analyzeDishImage = async (
     throw new Error('الرجاء توفير مفتاح API في الإعدادات أولاً.');
   }
 
-  onProgress?.('جاري تجهيز وضغط الصورة للتحليل...');
-  const prepared = await prepareImageForGemini(file);
+  let prepared: PreparedImage;
+  if ('data' in fileOrPrepared && typeof fileOrPrepared.data === 'string') {
+    prepared = fileOrPrepared;
+  } else {
+    onProgress?.('جاري تجهيز وضغط الصورة للتحليل...');
+    prepared = await prepareImageForGemini(fileOrPrepared as File);
+  }
 
   onProgress?.('جاري تحليل الصورة باستخدام الذكاء الاصطناعي...');
   const ai = new GoogleGenAI({ apiKey });
