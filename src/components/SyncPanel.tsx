@@ -13,10 +13,14 @@ import {
   RotateCcw,
   Clock,
   CheckCircle2,
-  Loader2
+  Loader2,
+  Crosshair,
+  ZoomIn,
+  Flashlight,
+  SwitchCamera
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { Html5Qrcode } from 'html5-qrcode';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { Meal, Beneficiaries, ScheduleMode, ReferenceIngredient, ApiSettings, ArchivedEvaluation } from '../types';
 import {
   QR_SCAN_STORAGE_KEY,
@@ -187,6 +191,7 @@ export default function SyncPanel({
   const [isGeneratingQR, setIsGeneratingQR] = useState(false);
   const [isPreparingQR, setIsPreparingQR] = useState(false);
   const [isQRPaused, setIsQRPaused] = useState(false);
+  const [qrIntervalMs, setQrIntervalMs] = useState<number>(QR_INTERVAL_MS);
   const [qrFrames, setQrFrames] = useState<QrFrame[]>(() => {
     try {
       const saved = sessionStorage.getItem(QR_GEN_STORAGE_KEY);
@@ -225,7 +230,17 @@ export default function SyncPanel({
   const [lastLoadedPartMsg, setLastLoadedPartMsg] = useState('');
   const [, setEtaTick] = useState(0);
 
+  // Camera Alignment & Hardware Controls
+  const [reticleSize, setReticleSize] = useState<number>(240);
+  const [lastQrSeenAt, setLastQrSeenAt] = useState<number>(0);
+  const [scanStartedAt, setScanStartedAt] = useState<number>(0);
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [zoomRange, setZoomRange] = useState<{ min: number; max: number; step: number; value: number } | null>(null);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+
   const scanSessionRef = useRef<ScanSessionState | null>(null);
+  const scannerInstanceRef = useRef<Html5Qrcode | null>(null);
   const legacyChunksRef = useRef<(string | null)[]>([]);
   const legacyTotalRef = useRef<number>(0);
   const lastFrameTimeRef = useRef<number>(0);
@@ -697,12 +712,12 @@ export default function SyncPanel({
     if (isGeneratingQR && !isQRPaused && qrFrames.length > 0) {
       interval = setInterval(() => {
         setChunkIdx((prev) => (prev + 1) % qrFrames.length);
-      }, QR_INTERVAL_MS);
+      }, qrIntervalMs);
     }
     return () => clearInterval(interval);
-  }, [isGeneratingQR, isQRPaused, qrFrames]);
+  }, [isGeneratingQR, isQRPaused, qrFrames, qrIntervalMs]);
 
-  // Smooth live ETA refresh while scanning
+  // Smooth live ETA & alignment indicator refresh while scanning
   useEffect(() => {
     if (!isScanningQR) return;
     const timer = setInterval(() => {
@@ -716,14 +731,65 @@ export default function SyncPanel({
     let html5QrCode: Html5Qrcode | null = null;
     let isComponentMounted = true;
 
+    const configureCameraHardware = async (instance: Html5Qrcode) => {
+      if (!isComponentMounted) return;
+      scannerInstanceRef.current = instance;
+
+      // Enable continuous autofocus when supported by the device camera
+      try {
+        const trackCaps = instance.getRunningTrackCapabilities?.() as any;
+        if (trackCaps && Array.isArray(trackCaps.focusMode) && trackCaps.focusMode.includes('continuous')) {
+          await instance.applyVideoConstraints({
+            advanced: [{ focusMode: 'continuous' }]
+          } as any);
+        }
+      } catch {
+        // Ignore on browsers that do not support focusMode constraint
+      }
+
+      // Detect zoom & torch capabilities
+      try {
+        const camCaps = instance.getRunningTrackCameraCapabilities?.();
+        if (camCaps && isComponentMounted) {
+          const zoom = camCaps.zoomFeature?.();
+          if (zoom && zoom.isSupported()) {
+            const min = zoom.min();
+            const max = zoom.max();
+            const step = zoom.step() || 0.1;
+            const current = zoom.value() ?? min;
+            setZoomRange({ min, max: Math.min(max, 4), step, value: current });
+          }
+          const torch = camCaps.torchFeature?.();
+          if (torch && torch.isSupported()) {
+            setTorchSupported(true);
+            setTorchOn(Boolean(torch.value()));
+          }
+        }
+      } catch {
+        // Ignore capability inspection errors
+      }
+    };
+
     const startScanner = async () => {
       try {
-        html5QrCode = new Html5Qrcode('qr-reader');
-        const config = { fps: 30, qrbox: { width: 250, height: 250 } };
+        html5QrCode = new Html5Qrcode('qr-reader', {
+          verbose: false,
+          formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
+          useBarCodeDetectorIfSupported: true
+        });
+        const config = {
+          fps: 30,
+          qrbox: (viewfinderWidth: number, viewfinderHeight: number) => {
+            const side = Math.max(180, Math.floor(Math.min(viewfinderWidth, viewfinderHeight) * 0.78));
+            if (isComponentMounted) setReticleSize(side);
+            return { width: side, height: side };
+          }
+        };
 
         let isDone = false;
         const stopAndFinalize = (message: string, clearProgress: boolean) => {
           const finalize = () => {
+            scannerInstanceRef.current = null;
             if (clearProgress) clearScanProgress();
             if (isComponentMounted) {
               setIsScanningQR(false);
@@ -772,6 +838,11 @@ export default function SyncPanel({
               cIdx < 1 || cIdx > cTotal
             ) {
               return;
+            }
+
+            // Signal active optical lock on QR even when scanning a previously captured frame
+            if (isComponentMounted) {
+              setLastQrSeenAt(Date.now());
             }
 
             let session = scanSessionRef.current;
@@ -891,6 +962,10 @@ export default function SyncPanel({
 
               if (isNaN(m) || isNaN(n) || n <= 0) return;
 
+              if (isComponentMounted) {
+                setLastQrSeenAt(Date.now());
+              }
+
               if (legacyTotalRef.current === 0 || legacyTotalRef.current !== n) {
                 legacyTotalRef.current = n;
                 legacyChunksRef.current = new Array(n).fill(null);
@@ -931,11 +1006,14 @@ export default function SyncPanel({
         };
 
         try {
-          await html5QrCode.start({ facingMode: 'environment' }, config, onScanSuccess, () => {});
+          await html5QrCode.start({ facingMode }, config, onScanSuccess, () => {});
+          await configureCameraHardware(html5QrCode);
         } catch {
           if (isComponentMounted) {
+            const fallbackMode = facingMode === 'environment' ? 'user' : 'environment';
             try {
-              await html5QrCode.start({ facingMode: 'user' }, config, onScanSuccess, () => {});
+              await html5QrCode.start({ facingMode: fallbackMode }, config, onScanSuccess, () => {});
+              await configureCameraHardware(html5QrCode);
             } catch {
               if (isComponentMounted) setMsg('تعذر الوصول إلى الكاميرا. يرجى التأكد من الصلاحيات.');
             }
@@ -951,6 +1029,11 @@ export default function SyncPanel({
 
     if (isScanningQR) {
       setMsg('');
+      setScanStartedAt(Date.now());
+      setLastQrSeenAt(0);
+      setZoomRange(null);
+      setTorchSupported(false);
+      setTorchOn(false);
       lastFrameTimeRef.current = Date.now();
       sessionCapturedRef.current = 0;
 
@@ -961,6 +1044,7 @@ export default function SyncPanel({
       return () => {
         clearTimeout(t);
         isComponentMounted = false;
+        scannerInstanceRef.current = null;
         if (html5QrCode && html5QrCode.isScanning) {
           html5QrCode.stop().then(() => html5QrCode?.clear()).catch(console.error);
         }
@@ -969,8 +1053,42 @@ export default function SyncPanel({
 
     return () => {
       isComponentMounted = false;
+      scannerInstanceRef.current = null;
     };
-  }, [isScanningQR]);
+  }, [isScanningQR, facingMode]);
+
+  const handleZoomChange = async (nextZoom: number) => {
+    const instance = scannerInstanceRef.current;
+    if (!instance || !zoomRange) return;
+    try {
+      const zoom = instance.getRunningTrackCameraCapabilities?.().zoomFeature?.();
+      if (zoom && zoom.isSupported()) {
+        await zoom.apply(nextZoom);
+        setZoomRange(prev => (prev ? { ...prev, value: nextZoom } : null));
+      }
+    } catch {
+      // Ignore unsupported zoom step
+    }
+  };
+
+  const handleToggleTorch = async () => {
+    const instance = scannerInstanceRef.current;
+    if (!instance || !torchSupported) return;
+    try {
+      const torch = instance.getRunningTrackCameraCapabilities?.().torchFeature?.();
+      if (torch && torch.isSupported()) {
+        const next = !torchOn;
+        await torch.apply(next);
+        setTorchOn(next);
+      }
+    } catch {
+      // Ignore torch error
+    }
+  };
+
+  const handleSwitchCamera = () => {
+    setFacingMode(prev => (prev === 'environment' ? 'user' : 'environment'));
+  };
 
   // Derived Scan Metrics & ETA
   const scannedPartsList = scanSession ? getSessionParts(scanSession) : [];
@@ -991,10 +1109,15 @@ export default function SyncPanel({
   const hasSavedPartialScan = !isScanningQR && totalFramesCount > 0 && capturedFramesCount > 0 && capturedFramesCount < totalFramesCount;
   const scanPercent = totalFramesCount > 0 ? Math.round((capturedFramesCount / totalFramesCount) * 100) : 0;
 
+  // Derived Camera Alignment State
+  const nowTs = Date.now();
+  const isAlignLocked = isScanningQR && lastQrSeenAt > 0 && nowTs - lastQrSeenAt < 1100;
+  const needsAlignAdjust = isScanningQR && !isAlignLocked && scanStartedAt > 0 && nowTs - Math.max(scanStartedAt, lastQrSeenAt) > 3000;
+
   // Derived Generator Metrics & ETA
   const currentFrame = qrFrames[chunkIdx];
-  const genTotalCycleSec = qrFrames.length > 0 ? Math.max(1, Math.ceil((qrFrames.length * QR_INTERVAL_MS) / 1000)) : 0;
-  const genRemainingCycleSec = qrFrames.length > 0 ? Math.max(1, Math.ceil(((qrFrames.length - chunkIdx) * QR_INTERVAL_MS) / 1000)) : 0;
+  const genTotalCycleSec = qrFrames.length > 0 ? Math.max(1, Math.ceil((qrFrames.length * qrIntervalMs) / 1000)) : 0;
+  const genRemainingCycleSec = qrFrames.length > 0 ? Math.max(1, Math.ceil(((qrFrames.length - chunkIdx) * qrIntervalMs) / 1000)) : 0;
 
   const sortedScannedParts = [...scannedPartsList].sort((a, b) => a.partIndex - b.partIndex);
 
@@ -1192,7 +1315,109 @@ export default function SyncPanel({
               </p>
             )}
 
-            <div id="qr-reader" className="mx-auto rounded-xl overflow-hidden w-full max-w-sm bg-black" style={{ minHeight: '300px' }} />
+            {/* Viewfinder with Precision QR Alignment Reticle */}
+            <div className="relative mx-auto rounded-2xl overflow-hidden w-full max-w-sm bg-black border border-blue-500/30 shadow-2xl">
+              <div id="qr-reader" className="w-full" style={{ minHeight: '300px' }} />
+
+              {/* Alignment Guide Overlay (matches decoded qrbox size pixel-for-pixel) */}
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
+                <div
+                  style={{ width: reticleSize, height: reticleSize }}
+                  className={`relative rounded-xl transition-all duration-200 ${
+                    isAlignLocked
+                      ? 'shadow-[0_0_28px_rgba(16,185,129,0.45)] ring-1 ring-emerald-400/50'
+                      : needsAlignAdjust
+                        ? 'shadow-[0_0_20px_rgba(251,191,36,0.25)] ring-1 ring-amber-400/35'
+                        : 'ring-1 ring-sky-400/25'
+                  }`}
+                >
+                  {/* 4 Corner L-Brackets */}
+                  <span className={`absolute -top-0.5 -left-0.5 w-7 h-7 border-t-[3.5px] border-l-[3.5px] rounded-tl-lg transition-colors duration-200 ${isAlignLocked ? 'border-emerald-400' : needsAlignAdjust ? 'border-amber-400' : 'border-sky-400'}`} />
+                  <span className={`absolute -top-0.5 -right-0.5 w-7 h-7 border-t-[3.5px] border-r-[3.5px] rounded-tr-lg transition-colors duration-200 ${isAlignLocked ? 'border-emerald-400' : needsAlignAdjust ? 'border-amber-400' : 'border-sky-400'}`} />
+                  <span className={`absolute -bottom-0.5 -left-0.5 w-7 h-7 border-b-[3.5px] border-l-[3.5px] rounded-bl-lg transition-colors duration-200 ${isAlignLocked ? 'border-emerald-400' : needsAlignAdjust ? 'border-amber-400' : 'border-sky-400'}`} />
+                  <span className={`absolute -bottom-0.5 -right-0.5 w-7 h-7 border-b-[3.5px] border-r-[3.5px] rounded-br-lg transition-colors duration-200 ${isAlignLocked ? 'border-emerald-400' : needsAlignAdjust ? 'border-amber-400' : 'border-sky-400'}`} />
+
+                  {/* 3 QR Finder-Square Corner Targets (matches QR 3-corner geometry) */}
+                  <span className={`absolute top-2.5 left-2.5 w-5 h-5 rounded-sm border-2 transition-colors duration-200 ${isAlignLocked ? 'border-emerald-400/80 bg-emerald-400/15' : 'border-white/40'}`} />
+                  <span className={`absolute top-2.5 right-2.5 w-5 h-5 rounded-sm border-2 transition-colors duration-200 ${isAlignLocked ? 'border-emerald-400/80 bg-emerald-400/15' : 'border-white/40'}`} />
+                  <span className={`absolute bottom-2.5 left-2.5 w-5 h-5 rounded-sm border-2 transition-colors duration-200 ${isAlignLocked ? 'border-emerald-400/80 bg-emerald-400/15' : 'border-white/40'}`} />
+
+                  {/* Center Crosshair */}
+                  <div className="absolute inset-0 flex items-center justify-center opacity-50">
+                    <Crosshair className={`w-6 h-6 transition-colors duration-200 ${isAlignLocked ? 'text-emerald-400' : needsAlignAdjust ? 'text-amber-300' : 'text-sky-300'}`} />
+                  </div>
+
+                  {/* Animated Scan Beam */}
+                  <div
+                    className={`absolute inset-x-3 h-0.5 rounded-full animate-qr-beam ${
+                      isAlignLocked
+                        ? 'bg-emerald-400 shadow-[0_0_10px_#34d399]'
+                        : 'bg-sky-400/80 shadow-[0_0_8px_#38bdf8]'
+                    }`}
+                  />
+                </div>
+              </div>
+
+              {/* Live Alignment Status Badge */}
+              <div className="pointer-events-none absolute bottom-2.5 inset-x-2 flex justify-center z-20">
+                <div
+                  className={`px-3 py-1 rounded-full text-[11px] font-bold backdrop-blur-md border transition-all duration-200 ${
+                    isAlignLocked
+                      ? 'bg-emerald-500/85 border-emerald-300 text-slate-950 shadow-lg'
+                      : needsAlignAdjust
+                        ? 'bg-amber-500/80 border-amber-300 text-slate-950'
+                        : 'bg-slate-900/80 border-sky-400/40 text-sky-200'
+                  }`}
+                >
+                  {isAlignLocked
+                    ? '✓ مضبوط على QR — حافظ على ثبات الكاميرا'
+                    : needsAlignAdjust
+                      ? 'قرّب الكاميرا أو طابق المربعات الثلاثة مع الإطار'
+                      : 'طابق مربعات زوايا رمز QR داخل الإطار'}
+                </div>
+              </div>
+            </div>
+
+            {/* Camera Alignment & Hardware Controls */}
+            <div className="mt-3 max-w-sm mx-auto flex flex-wrap items-center justify-center gap-2">
+              <button
+                onClick={handleSwitchCamera}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-blue-200 text-xs transition-colors"
+              >
+                <SwitchCamera className="w-3.5 h-3.5" />
+                تبديل الكاميرا
+              </button>
+
+              {torchSupported && (
+                <button
+                  onClick={handleToggleTorch}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs transition-colors ${
+                    torchOn
+                      ? 'bg-amber-400/20 border-amber-400/50 text-amber-200'
+                      : 'bg-slate-800/80 hover:bg-slate-700 border-slate-700 text-blue-200'
+                  }`}
+                >
+                  <Flashlight className="w-3.5 h-3.5" />
+                  {torchOn ? 'إطفاء الإضاءة' : 'تشغيل الإضاءة'}
+                </button>
+              )}
+
+              {zoomRange && zoomRange.max > zoomRange.min && (
+                <div className="w-full flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/70 border border-blue-500/20 text-xs text-blue-200">
+                  <ZoomIn className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                  <span className="shrink-0">تقريب ({zoomRange.value.toFixed(1)}x)</span>
+                  <input
+                    type="range"
+                    min={zoomRange.min}
+                    max={zoomRange.max}
+                    step={zoomRange.step}
+                    value={zoomRange.value}
+                    onChange={(e) => handleZoomChange(parseFloat(e.target.value))}
+                    className="w-full accent-blue-400 cursor-pointer"
+                  />
+                </div>
+              )}
+            </div>
 
             {/* Live Sectioned Parts Progress */}
             {sortedScannedParts.length > 0 && (
@@ -1276,12 +1501,39 @@ export default function SyncPanel({
               {!isQRPaused && ` (المتبقي في الدورة الحالية: ~${formatDuration(genRemainingCycleSec)})`}
             </div>
 
-            <div className="p-4 bg-white rounded-2xl inline-block shadow-xl">
+            <div className="relative p-3 bg-white rounded-2xl inline-block shadow-xl ring-4 ring-emerald-500/20">
+              <span className="pointer-events-none absolute -top-1.5 -left-1.5 w-5 h-5 border-t-[3px] border-l-[3px] border-emerald-400 rounded-tl-lg" />
+              <span className="pointer-events-none absolute -top-1.5 -right-1.5 w-5 h-5 border-t-[3px] border-r-[3px] border-emerald-400 rounded-tr-lg" />
+              <span className="pointer-events-none absolute -bottom-1.5 -left-1.5 w-5 h-5 border-b-[3px] border-l-[3px] border-emerald-400 rounded-bl-lg" />
+              <span className="pointer-events-none absolute -bottom-1.5 -right-1.5 w-5 h-5 border-b-[3px] border-r-[3px] border-emerald-400 rounded-br-lg" />
               <QRCodeSVG
                 value={currentFrame.value}
                 size={300}
                 level="L"
+                marginSize={4}
               />
+            </div>
+
+            {/* Display Speed Selector to adapt to camera capture speed */}
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs">
+              <span className="text-emerald-200/70">سرعة تبديل الرموز:</span>
+              {[
+                { label: 'سريع (250ms)', ms: 250 },
+                { label: 'متوازن (350ms)', ms: 350 },
+                { label: 'دقيق (500ms)', ms: 500 }
+              ].map((opt) => (
+                <button
+                  key={opt.ms}
+                  onClick={() => setQrIntervalMs(opt.ms)}
+                  className={`px-2.5 py-1 rounded-lg border transition-colors ${
+                    qrIntervalMs === opt.ms
+                      ? 'bg-emerald-500 text-slate-900 border-emerald-400 font-bold'
+                      : 'bg-slate-900/60 text-emerald-200/80 border-emerald-500/20 hover:border-emerald-500/40'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
 
             {genParts.length > 1 && (
