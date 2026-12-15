@@ -1,14 +1,307 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import { Meal, DishEvaluation } from '../types';
 import * as xlsx from 'xlsx';
 
+const GEMINI_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-1.5-flash'
+];
+
+export function cleanApiKey(rawKey?: string): string {
+  const cleaned = (rawKey || '')
+    .replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '')
+    .trim();
+  if (cleaned) return cleaned;
+
+  const envKey = typeof process !== 'undefined' ? (process.env?.GEMINI_API_KEY || '') : '';
+  if (envKey && envKey !== 'undefined' && envKey !== 'null') {
+    return envKey.trim();
+  }
+  return '';
+}
+
+function extractRawErrorDetails(error: any): { status?: number; message: string; codeText?: string } {
+  let status: number | undefined = typeof error?.status === 'number' ? error.status : undefined;
+  let message: string = typeof error?.message === 'string' ? error.message : String(error || '');
+  let codeText: string | undefined;
+
+  if (message.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(message);
+      const inner = parsed?.error || parsed;
+      if (typeof inner?.code === 'number' && !status) status = inner.code;
+      if (typeof inner?.status === 'string') codeText = inner.status;
+      if (typeof inner?.message === 'string') message = inner.message;
+    } catch {
+      // Keep original message
+    }
+  }
+  return { status, message, codeText };
+}
+
+function isAuthError(error: any): boolean {
+  const { status, message, codeText } = extractRawErrorDetails(error);
+  const lower = message.toLowerCase();
+  if (status === 401 || status === 403) return true;
+  if (codeText === 'UNAUTHENTICATED' || codeText === 'PERMISSION_DENIED') return true;
+  if (
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('invalid api key') ||
+    lower.includes('permission denied') ||
+    lower.includes('referrer blocked') ||
+    lower.includes('api_key_http_referrer_blocked')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatGeminiError(error: any): Error {
+  const { status, message } = extractRawErrorDetails(error);
+  const lower = message.toLowerCase();
+
+  if (
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('invalid api key') ||
+    (status === 400 && lower.includes('api key'))
+  ) {
+    return new Error(
+      'مفتاح API غير صالح. تأكد من نسخه كاملاً من Google AI Studio بدون مسافات أو أحرف ناقصة (يبدأ عادةً بـ AIzaSy).'
+    );
+  }
+
+  if (lower.includes('referrer') || lower.includes('api_key_http_referrer_blocked')) {
+    return new Error(
+      'مفتاح API مقيد بنطاق موقع معين (HTTP Referrer). قم بإزالة قيود النطاق أو السماح بهذا الموقع من إعدادات المفتاح.'
+    );
+  }
+
+  if (status === 401 || status === 403 || lower.includes('permission denied')) {
+    return new Error(
+      'مفتاح API مرفوض أو لا يملك صلاحية الوصول (403). تأكد من تفعيل Generative Language API في Google AI Studio / Google Cloud.'
+    );
+  }
+
+  if (status === 429 || lower.includes('quota') || lower.includes('resource_exhausted') || lower.includes('rate limit')) {
+    return new Error(
+      'تم تجاوز حد الطلبات المسموح به لمفتاح API حالياً (429). انتظر قليلاً ثم أعد المحاولة أو راجع حصتك في Google AI Studio.'
+    );
+  }
+
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('network error') ||
+    lower.includes('load failed') ||
+    lower.includes('err_internet')
+  ) {
+    return new Error(
+      'تعذر الاتصال بخوادم Google Gemini. تأكد من اتصال الإنترنت أو عدم حجب الشبكة لخدمة Google AI.'
+    );
+  }
+
+  if (lower.includes('mime') || lower.includes('unsupported') || lower.includes('unable to process input image')) {
+    return new Error(
+      'تعذر قراءة صيغة الصورة المرفوعة. جرّب التقاط الصورة بصيغة JPG أو PNG أو تصغير حجمها.'
+    );
+  }
+
+  if (lower.includes('safety') || lower.includes('blocked')) {
+    return new Error('تم حجب الاستجابة بسبب سياسة المحتوى. جرّب صورة أوضح للطبق.');
+  }
+
+  if (status === 404 || lower.includes('not found')) {
+    return new Error(
+      'نموذج الذكاء الاصطناعي غير متاح حالياً لهذا المفتاح (404). تحقق من صلاحيات مفتاحك في Google AI Studio.'
+    );
+  }
+
+  return new Error(
+    message ? `حدث خطأ أثناء التحليل: ${message}` : 'حدث خطأ غير متوقع أثناء التحليل.'
+  );
+}
+
+function parseJsonSafely<T = any>(rawText: string): T {
+  const trimmed = (rawText || '').trim();
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(stripped) as T;
+  } catch {
+    const start = stripped.indexOf('{');
+    const end = stripped.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(stripped.slice(start, end + 1)) as T;
+    }
+    throw new Error('تعذر قراءة استجابة الذكاء الاصطناعي كبيانات JSON صالحة.');
+  }
+}
+
+function inferImageMimeType(file: File): string {
+  const raw = (file.type || '').toLowerCase().trim();
+  if (raw === 'image/jpg') return 'image/jpeg';
+  if (raw.startsWith('image/')) return raw;
+
+  const name = (file.name || '').toLowerCase();
+  if (name.endsWith('.png')) return 'image/png';
+  if (name.endsWith('.webp')) return 'image/webp';
+  if (name.endsWith('.heic')) return 'image/heic';
+  if (name.endsWith('.heif')) return 'image/heif';
+  return 'image/jpeg';
+}
+
+function readFileAsBase64(file: File): Promise<{ data: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      if (commaIdx === -1) {
+        reject(new Error('تعذر قراءة بيانات الملف.'));
+        return;
+      }
+      resolve({
+        data: result.slice(commaIdx + 1),
+        mimeType: inferImageMimeType(file)
+      });
+    };
+    reader.onerror = () => reject(new Error('فشل في قراءة الملف من الجهاز.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * Resizes and normalizes any browser-decodable image to a compact JPEG (<= 1280px),
+ * guaranteeing a valid 'image/jpeg' MIME type and avoiding mobile payload timeouts.
+ */
+async function prepareImageForGemini(file: File): Promise<{ data: string; mimeType: string }> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return readFileAsBase64(file);
+  }
+
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+
+    img.onload = () => {
+      try {
+        URL.revokeObjectURL(objectUrl);
+        const maxDim = 1280;
+        let width = img.naturalWidth || img.width;
+        let height = img.naturalHeight || img.height;
+
+        if (!width || !height) {
+          readFileAsBase64(file).then(resolve).catch(reject);
+          return;
+        }
+
+        if (width > maxDim || height > maxDim) {
+          if (width >= height) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          } else {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          readFileAsBase64(file).then(resolve).catch(reject);
+          return;
+        }
+
+        // Fill white background before drawing so transparent PNGs convert cleanly to JPEG
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+        const commaIdx = dataUrl.indexOf(',');
+        if (commaIdx === -1) {
+          readFileAsBase64(file).then(resolve).catch(reject);
+          return;
+        }
+        resolve({
+          data: dataUrl.slice(commaIdx + 1),
+          mimeType: 'image/jpeg'
+        });
+      } catch {
+        readFileAsBase64(file).then(resolve).catch(reject);
+      }
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      readFileAsBase64(file).then(resolve).catch(reject);
+    };
+
+    img.src = objectUrl;
+  });
+}
+
+async function generateWithModelFallback(
+  ai: GoogleGenAI,
+  buildRequest: (model: string) => any,
+  onProgress?: (msg: string) => void
+): Promise<{ text: string; model: string }> {
+  let lastError: any = null;
+
+  for (let i = 0; i < GEMINI_MODELS.length; i++) {
+    const model = GEMINI_MODELS[i];
+    try {
+      if (i > 0) {
+        onProgress?.(`جاري المحاولة بنموذج بديل (${model})...`);
+      }
+      const response = await ai.models.generateContent(buildRequest(model));
+      const text = response?.text;
+      if (!text || !text.trim()) {
+        throw new Error('لم يتم إرجاع أي نص من النموذج.');
+      }
+      return { text, model };
+    } catch (err: any) {
+      lastError = err;
+      if (isAuthError(err)) {
+        throw formatGeminiError(err);
+      }
+    }
+  }
+
+  throw formatGeminiError(lastError);
+}
+
+export const testGeminiApiKey = async (rawApiKey: string): Promise<{ model: string }> => {
+  const apiKey = cleanApiKey(rawApiKey);
+  if (!apiKey) {
+    throw new Error('الرجاء إدخال مفتاح API أولاً.');
+  }
+  const ai = new GoogleGenAI({ apiKey });
+  const result = await generateWithModelFallback(ai, (model) => ({
+    model,
+    contents: 'Reply with OK',
+    config: { maxOutputTokens: 16 }
+  }));
+  return { model: result.model };
+};
+
 export const analyzeMenuDocument = async (
   file: File,
-  apiKey: string,
+  rawApiKey: string,
   onProgress?: (msg: string) => void
 ): Promise<Meal[]> => {
+  const apiKey = cleanApiKey(rawApiKey);
   if (!apiKey) {
-    throw new Error('الرجاء توفير مفتاح API.');
+    throw new Error('الرجاء توفير مفتاح API في الإعدادات.');
   }
 
   onProgress?.('جاري معالجة الملف...');
@@ -44,9 +337,41 @@ export const analyzeMenuDocument = async (
     - تأكد من أن quantityPerPerson رقم صالح وليس نصاً.
   `;
 
+  const menuResponseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      meals: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            day: { type: Type.STRING },
+            type: { type: Type.STRING },
+            name: { type: Type.STRING },
+            ingredients: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  quantityPerPerson: { type: Type.NUMBER },
+                  unit: { type: Type.STRING }
+                },
+                required: ['name', 'quantityPerPerson', 'unit']
+              }
+            }
+          },
+          required: ['type', 'name', 'ingredients']
+        }
+      }
+    },
+    required: ['meals']
+  };
+
   const parseResponseText = (text: string): Meal[] => {
-    const jsonResponse = JSON.parse(text);
-    return jsonResponse.meals.map((meal: any) => ({
+    const jsonResponse = parseJsonSafely<any>(text);
+    const list = Array.isArray(jsonResponse?.meals) ? jsonResponse.meals : [];
+    return list.map((meal: any) => ({
       id: Math.random().toString(36).substring(2, 9),
       day: meal.day || 'monday',
       type: meal.type || 'lunch',
@@ -62,14 +387,19 @@ export const analyzeMenuDocument = async (
 
   const name = (file.name || '').toLowerCase();
   const type = (file.type || '').toLowerCase();
-
-  const isExcel = name.endsWith('.xlsx') || name.endsWith('.xls') || name.endsWith('.csv') || type.includes('excel') || type.includes('spreadsheetml') || type.includes('csv');
+  const isExcel =
+    name.endsWith('.xlsx') ||
+    name.endsWith('.xls') ||
+    name.endsWith('.csv') ||
+    type.includes('excel') ||
+    type.includes('spreadsheetml') ||
+    type.includes('csv');
 
   if (isExcel) {
     onProgress?.('جاري قراءة محتوى دفتر الإكسيل...');
     const buffer = await file.arrayBuffer();
     const workbook = xlsx.read(buffer, { type: 'array' });
-    
+
     let excelText = '';
     for (const sheetName of workbook.SheetNames) {
       const sheet = workbook.Sheets[sheetName];
@@ -78,129 +408,149 @@ export const analyzeMenuDocument = async (
     }
 
     onProgress?.('جاري تحليل المحتوى باستخدام الذكاء الاصطناعي...');
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: prompt + "\n\n" + excelText,
-      config: { responseMimeType: "application/json" }
-    });
-
-    const text = response.text;
-    if (!text) throw new Error("لم يتم إرجاع أي نص من النموذج.");
-    return parseResponseText(text);
-  } else {
-    const supportedTypes = ['application/pdf', 'text/plain', 'text/csv', 'text/html', 'image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif'];
-    if (!supportedTypes.includes(type) && !type.startsWith('image/')) {
-       throw new Error(`نوع الملف غير مدعوم للمعالجة المباشرة (${type || name}). يرجى رفع ملف إكسيل، PDF، أو صورة.`);
-    }
-
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-      reader.onload = async () => {
-        try {
-          const base64Data = (reader.result as string).split(',')[1];
-          onProgress?.('جاري تحليل المحتوى باستخدام الذكاء الاصطناعي...');
-          
-          const response = await ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents: [
-              prompt,
-              {
-                inlineData: {
-                  data: base64Data,
-                  mimeType: file.type
-                }
-              }
-            ],
-            config: {
-              responseMimeType: "application/json",
-            }
-          });
-
-          const text = response.text;
-          if(!text) throw new Error("لم يتم إرجاع أي نص من النموذج.");
-          
-          resolve(parseResponseText(text));
-        } catch (error) {
-          console.error('Gemini Analysis Error:', error);
-          reject(error);
+    const { text } = await generateWithModelFallback(
+      ai,
+      (model) => ({
+        model,
+        contents: prompt + '\n\n' + excelText,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: menuResponseSchema
         }
-      };
-      reader.onerror = (error) => reject(error);
-    });
+      }),
+      onProgress
+    );
+    return parseResponseText(text);
   }
+
+  const isImage =
+    type.startsWith('image/') ||
+    /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif)$/i.test(name);
+  const supportedNonImageTypes = ['application/pdf', 'text/plain', 'text/csv', 'text/html'];
+  if (!isImage && !supportedNonImageTypes.includes(type) && !name.endsWith('.pdf')) {
+    throw new Error(
+      `نوع الملف غير مدعوم للمعالجة المباشرة (${type || name}). يرجى رفع ملف إكسيل، PDF، أو صورة.`
+    );
+  }
+
+  const prepared = isImage
+    ? await prepareImageForGemini(file)
+    : await readFileAsBase64(file).then(r => ({
+        data: r.data,
+        mimeType: type || (name.endsWith('.pdf') ? 'application/pdf' : 'text/plain')
+      }));
+
+  onProgress?.('جاري تحليل المحتوى باستخدام الذكاء الاصطناعي...');
+  const { text } = await generateWithModelFallback(
+    ai,
+    (model) => ({
+      model,
+      contents: [
+        prompt,
+        {
+          inlineData: {
+            data: prepared.data,
+            mimeType: prepared.mimeType
+          }
+        }
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: menuResponseSchema
+      }
+    }),
+    onProgress
+  );
+
+  return parseResponseText(text);
 };
 
 export const analyzeDishImage = async (
   file: File,
   referenceMeal: Meal | null,
-  apiKey: string,
+  rawApiKey: string,
   onProgress?: (msg: string) => void
 ): Promise<DishEvaluation> => {
-  if (!apiKey) throw new Error('الرجاء توفير مفتاح API.');
+  const apiKey = cleanApiKey(rawApiKey);
+  if (!apiKey) {
+    throw new Error('الرجاء توفير مفتاح API في الإعدادات أولاً.');
+  }
 
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onload = async () => {
-      try {
-        const base64Data = (reader.result as string).split(',')[1];
-        
-        onProgress?.('جاري تحليل الصورة باستخدام الذكاء الاصطناعي...');
-        
-        const ai = new GoogleGenAI({ apiKey });
-        
-        let prompt = `
-          أنت خبير تغذية وطباخ محترف في الإطعام الجماعي.
-          قم بتحليل صورة هذا الطبق واستخرج المكونات التي تراها بالعين المجردة مع تقدير كمياتها بالنسبة لفرد واحد.
-        `;
+  onProgress?.('جاري تجهيز وضغط الصورة للتحليل...');
+  const prepared = await prepareImageForGemini(file);
 
-        if (referenceMeal) {
-          prompt += `
-          وقارن الطبق المصور مع قائمة المقادير المخصصة لهذه الوجبة:
-          اسم الوجبة: ${referenceMeal.name}
-          المقادير المبرمجة للفرد:
-          ${referenceMeal.ingredients.map(ing => `- ${ing.name}: ${ing.quantityPerPerson} ${ing.unit}`).join('\n')}
-          
-          قم بتقييم ما إذا كان الطبق في الصورة يطابق أو ينقص أو يزيد عن المقادير المبرمجة. هل هناك مكونات مفقودة؟ هل الكمية تبدو وفق المعايير؟
-          `;
+  onProgress?.('جاري تحليل الصورة باستخدام الذكاء الاصطناعي...');
+  const ai = new GoogleGenAI({ apiKey });
+
+  let prompt = `
+    أنت خبير تغذية وطباخ محترف في الإطعام الجماعي.
+    قم بتحليل صورة هذا الطبق واستخرج المكونات التي تراها بالعين المجردة مع تقدير كمياتها بالنسبة لفرد واحد.
+  `;
+
+  if (referenceMeal) {
+    prompt += `
+    وقارن الطبق المصور مع قائمة المقادير المخصصة لهذه الوجبة:
+    اسم الوجبة: ${referenceMeal.name}
+    المقادير المبرمجة للفرد:
+    ${referenceMeal.ingredients.map(ing => `- ${ing.name}: ${ing.quantityPerPerson} ${ing.unit}`).join('\n')}
+    
+    قم بتقييم ما إذا كان الطبق في الصورة يطابق أو ينقص أو يزيد عن المقادير المبرمجة. هل هناك مكونات مفقودة؟ هل الكمية تبدو وفق المعايير؟
+    `;
+  }
+
+  prompt += `
+    قم بصياغة إجابتك كـ JSON بالشكل التالي:
+    {
+      "detectedIngredients": ["مكون 1 مع الكمية التقديرية", "مكون 2..."],
+      "evaluation": "نص التقييم والمقارنة مع الوجبة المرجعية (إن وجدت)، مع ذكر النواقص والملاحظات حول جودة وكمية التقديم بصيغة احترافية.",
+      "score": رقم من 1 إلى 10 يمثل مدى التطابق والوفرة والجودة
+    }
+  `;
+
+  const dishSchema = {
+    type: Type.OBJECT,
+    properties: {
+      detectedIngredients: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING }
+      },
+      evaluation: { type: Type.STRING },
+      score: { type: Type.NUMBER }
+    },
+    required: ['detectedIngredients', 'evaluation', 'score']
+  };
+
+  const { text } = await generateWithModelFallback(
+    ai,
+    (model) => ({
+      model,
+      contents: [
+        prompt,
+        {
+          inlineData: {
+            data: prepared.data,
+            mimeType: prepared.mimeType
+          }
         }
-
-        prompt += `
-          قم بصياغة إجابتك كـ JSON بالشكل التالي:
-          {
-            "detectedIngredients": ["مكون 1 مع الكمية التقديرية", "مكون 2..."],
-            "evaluation": "نص التقييم والمقارنة مع الوجبة المرجعية (إن وجدت)، مع ذكر النواقص والملاحظات حول جودة وكمية التقديم بصيغة احترافية.",
-            "score": رقم من 1 إلى 10 يمثل مدى التطابق والوفرة والجودة
-          }
-        `;
-
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: [
-            prompt,
-            {
-              inlineData: {
-                data: base64Data,
-                mimeType: file.type
-              }
-            }
-          ],
-          config: {
-            responseMimeType: "application/json",
-          }
-        });
-
-        const text = response.text;
-        if(!text) throw new Error("لم يتم إرجاع أي نص من النموذج.");
-        
-        const jsonResponse = JSON.parse(text);
-        resolve(jsonResponse as DishEvaluation);
-      } catch (error) {
-        console.error('Gemini Dish Analysis Error:', error);
-        reject(error);
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: dishSchema
       }
-    };
-    reader.onerror = (error) => reject(error);
-  });
+    }),
+    onProgress
+  );
+
+  const parsed = parseJsonSafely<any>(text);
+  const rawScore = Number(parsed?.score);
+  return {
+    detectedIngredients: Array.isArray(parsed?.detectedIngredients)
+      ? parsed.detectedIngredients.map((item: any) => String(item))
+      : [],
+    evaluation:
+      typeof parsed?.evaluation === 'string' && parsed.evaluation.trim()
+        ? parsed.evaluation
+        : 'تم تحليل الصورة بنجاح.',
+    score: Number.isFinite(rawScore) ? Math.min(10, Math.max(1, Math.round(rawScore))) : 5
+  };
 };

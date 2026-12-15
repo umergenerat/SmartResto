@@ -1,10 +1,11 @@
 import React, { useRef, useState } from 'react';
-import { UploadCloud, ScanSearch, AlertCircle, Search, Star, Archive, Printer, Share2, Trash2, History, X, Clock, Calendar } from 'lucide-react';
+import { UploadCloud, ScanSearch, AlertCircle, Search, Star, Archive, Printer, Share2, Trash2, History, X, Clock, Calendar, Key } from 'lucide-react';
 import { Meal, DishEvaluation, ArchivedEvaluation } from '../types';
 
 interface EvaluationPanelProps {
   meals: Meal[];
   evalImagePreview: string | null;
+  hasEvalImage?: boolean;
   evalReferenceMealId: string;
   setEvalReferenceMealId: (id: string) => void;
   isEvaluating: boolean;
@@ -16,6 +17,8 @@ interface EvaluationPanelProps {
   onArchive: () => void;
   archivedEvaluations: ArchivedEvaluation[];
   onDeleteArchive: (id: string) => void;
+  hasApiKey?: boolean;
+  onOpenConfig?: () => void;
 }
 
 const daysLabels: Record<string, string> = {
@@ -27,9 +30,9 @@ const mealTypeLabels: Record<string, string> = {
 };
 
 export default function EvaluationPanel({
-  meals, evalImagePreview, evalReferenceMealId, setEvalReferenceMealId,
+  meals, evalImagePreview, hasEvalImage = false, evalReferenceMealId, setEvalReferenceMealId,
   isEvaluating, evalResult, evalErrorMsg, uploadMsg, onFileChange, onEvaluate,
-  onArchive, archivedEvaluations, onDeleteArchive
+  onArchive, archivedEvaluations, onDeleteArchive, hasApiKey = true, onOpenConfig
 }: EvaluationPanelProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [showHistory, setShowHistory] = useState(false);
@@ -291,10 +294,25 @@ export default function EvaluationPanel({
             </div>
           )}
 
-          <button onClick={onEvaluate} disabled={!evalImagePreview || isEvaluating} className="btn-primary w-full py-3">
+          <button onClick={onEvaluate} disabled={(!evalImagePreview && !hasEvalImage) || isEvaluating} className="btn-primary w-full py-3">
             <ScanSearch className="w-4 h-4" />
             {isEvaluating ? 'جاري التحليل...' : 'بدء تقييم الطبق'}
           </button>
+
+          {!hasApiKey && onOpenConfig && (
+            <div className="flex items-center justify-between gap-2 p-3 rounded-xl text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30">
+              <span className="flex items-center gap-1.5">
+                <Key className="w-4 h-4 text-amber-400 shrink-0" />
+                لم يتم إدخال مفتاح Gemini API بعد.
+              </span>
+              <button
+                onClick={onOpenConfig}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-bold shrink-0 transition-colors"
+              >
+                إدخال المفتاح
+              </button>
+            </div>
+          )}
 
           {uploadMsg && isEvaluating && (
             <div className="flex items-center gap-2 text-sm text-emerald-400 animate-pulse">
@@ -303,9 +321,21 @@ export default function EvaluationPanel({
             </div>
           )}
           {evalErrorMsg && (
-            <div className="flex items-center gap-2 p-3 rounded-xl text-sm text-red-300"
+            <div className="p-3 rounded-xl text-sm text-red-300 space-y-2"
                  style={{ background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.2)' }}>
-              <AlertCircle className="w-4 h-4 shrink-0" /> {evalErrorMsg}
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{evalErrorMsg}</span>
+              </div>
+              {onOpenConfig && (
+                <button
+                  onClick={onOpenConfig}
+                  className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-200 transition-colors"
+                >
+                  <Key className="w-3.5 h-3.5" />
+                  فحص واختبار مفتاح API في الإعدادات
+                </button>
+              )}
             </div>
           )}
         </div>

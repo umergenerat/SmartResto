@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { Meal, Beneficiaries, ScheduleMode, TotalsResult, DetailedResult, DayOfWeek, MealType, ReferenceIngredient, DishEvaluation, ApiSettings, ArchivedEvaluation } from './types';
-import { analyzeMenuDocument, analyzeDishImage } from './lib/gemini';
+import { analyzeMenuDocument, analyzeDishImage, cleanApiKey } from './lib/gemini';
 import Sidebar from './components/Sidebar';
 import Dashboard from './components/Dashboard';
 import ConfigPanel from './components/ConfigPanel';
@@ -218,10 +218,10 @@ export default function App() {
     setUploadMsg('جاري تحضير الملف...');
     setAiError('');
     try {
-      const apiKey = apiSettings.apiKey;
+      const apiKey = cleanApiKey(apiSettings.apiKey);
       if (!apiKey) {
         if (apiSettings.useOpenModel) throw new Error('ميزة النماذج المفتوحة قيد التطوير. يرجى إدخال مفتاح Gemini API.');
-        throw new Error('مفتاح API غير متوفر');
+        throw new Error('مفتاح API غير متوفر. يرجى إدخاله في الإعدادات.');
       }
       const extracted = await analyzeMenuDocument(file, apiKey, setUploadMsg);
       if (extracted.length > 0) {
@@ -243,6 +243,7 @@ export default function App() {
     return new Promise((resolve) => {
       const reader = new FileReader();
       reader.onload = (event) => {
+        const dataUrl = event.target?.result as string;
         const img = new Image();
         img.onload = () => {
           const canvas = document.createElement('canvas');
@@ -258,8 +259,10 @@ export default function App() {
           ctx?.drawImage(img, 0, 0, width, height);
           resolve(canvas.toDataURL('image/jpeg', 0.6));
         };
-        img.src = event.target?.result as string;
+        img.onerror = () => resolve(dataUrl || '');
+        img.src = dataUrl;
       };
+      reader.onerror = () => resolve('');
       reader.readAsDataURL(file);
     });
   };
@@ -267,9 +270,12 @@ export default function App() {
   const handleEvalFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (!file.type.startsWith('image/')) { setEvalErrorMsg('الرجاء رفع صورة صالحة'); return; }
+    const isImageFile =
+      file.type.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
+    if (!isImageFile) { setEvalErrorMsg('الرجاء رفع صورة صالحة'); return; }
     setEvalImage(file);
-    compressImage(file).then(preview => setEvalImagePreview(preview));
+    compressImage(file).then(preview => setEvalImagePreview(preview || null));
     setEvalResult(null);
     setEvalErrorMsg('');
   };
@@ -280,10 +286,10 @@ export default function App() {
     setEvalErrorMsg('');
     setEvalResult(null);
     try {
-      const apiKey = apiSettings.apiKey;
+      const apiKey = cleanApiKey(apiSettings.apiKey);
       if (!apiKey) {
         if (apiSettings.useOpenModel) throw new Error('ميزة النماذج المفتوحة قيد التطوير. يرجى إدخال مفتاح Gemini API.');
-        throw new Error('مفتاح API غير متوفر');
+        throw new Error('مفتاح API غير متوفر. يرجى إدخال مفتاح Gemini API في الإعدادات.');
       }
       const refMeal = meals.find(m => m.id === evalReferenceMealId) || null;
       const result = await analyzeDishImage(evalImage, refMeal, apiKey, setUploadMsg);
@@ -494,6 +500,7 @@ export default function App() {
           <EvaluationPanel
             meals={meals}
             evalImagePreview={evalImagePreview}
+            hasEvalImage={Boolean(evalImage)}
             evalReferenceMealId={evalReferenceMealId}
             setEvalReferenceMealId={setEvalReferenceMealId}
             isEvaluating={isEvaluating}
@@ -505,6 +512,8 @@ export default function App() {
             onArchive={archiveEvaluation}
             archivedEvaluations={archivedEvaluations}
             onDeleteArchive={deleteArchivedEvaluation}
+            hasApiKey={Boolean(cleanApiKey(apiSettings.apiKey))}
+            onOpenConfig={() => setActiveTab('config')}
           />
         )}
 

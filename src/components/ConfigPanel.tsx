@@ -1,6 +1,7 @@
 import React, { useState, useRef } from 'react';
-import { Settings, CalendarDays, UtensilsCrossed, Plus, ListPlus, FileUp, Trash2, ChevronDown, ChevronUp, Cpu, Key, Bot } from 'lucide-react';
+import { Settings, CalendarDays, UtensilsCrossed, Plus, ListPlus, FileUp, Trash2, ChevronDown, ChevronUp, Cpu, Key, Bot, Eye, EyeOff, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 import { Beneficiaries, ScheduleMode, ReferenceIngredient, ApiSettings } from '../types';
+import { testGeminiApiKey } from '../lib/gemini';
 import * as xlsx from 'xlsx';
 
 interface ConfigPanelProps {
@@ -25,7 +26,29 @@ export default function ConfigPanel({
   const [showBulk, setShowBulk] = useState(false);
   const [bulkText, setBulkText] = useState('');
   const [showRefTable, setShowRefTable] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [isTestingKey, setIsTestingKey] = useState(false);
+  const [keyTestResult, setKeyTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const bulkFileRef = useRef<HTMLInputElement>(null);
+
+  const handleTestApiKey = async () => {
+    setIsTestingKey(true);
+    setKeyTestResult(null);
+    try {
+      const { model } = await testGeminiApiKey(apiSettings.apiKey);
+      setKeyTestResult({
+        ok: true,
+        msg: `المفتاح يعمل بنجاح! (النموذج المتصل: ${model})`
+      });
+    } catch (err: any) {
+      setKeyTestResult({
+        ok: false,
+        msg: err?.message || 'فشل اختبار مفتاح API.'
+      });
+    } finally {
+      setIsTestingKey(false);
+    }
+  };
 
   const addRef = () =>
     setReferenceIngredients([...referenceIngredients, { id: generateId(), name: '', quantityPerPerson: 0, unit: 'غ' }]);
@@ -158,13 +181,54 @@ export default function ConfigPanel({
             <label className="flex items-center gap-2 text-xs font-semibold text-slate-300 mb-2">
               <Key className="w-3.5 h-3.5 text-emerald-500" /> مفتاح API الخاص بـ Gemini
             </label>
-            <input
-              type="password"
-              value={apiSettings.apiKey}
-              onChange={e => setApiSettings({ ...apiSettings, apiKey: e.target.value })}
-              className="smart-input text-sm"
-              placeholder="AIzaSy..."
-            />
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <input
+                  type={showApiKey ? 'text' : 'password'}
+                  value={apiSettings.apiKey}
+                  onChange={e => {
+                    setApiSettings({ ...apiSettings, apiKey: e.target.value.trim() });
+                    if (keyTestResult) setKeyTestResult(null);
+                  }}
+                  dir="ltr"
+                  className="smart-input text-sm pl-10"
+                  placeholder="AIzaSy..."
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowApiKey(!showApiKey)}
+                  title={showApiKey ? 'إخفاء المفتاح' : 'إظهار المفتاح'}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 transition-colors"
+                >
+                  {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={handleTestApiKey}
+                disabled={isTestingKey || !apiSettings.apiKey.trim()}
+                className="px-3.5 py-2.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-50 border border-emerald-500/30 text-emerald-300 text-xs font-bold shrink-0 flex items-center gap-1.5 transition-colors"
+              >
+                {isTestingKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                {isTestingKey ? 'جاري الفحص...' : 'اختبار المفتاح'}
+              </button>
+            </div>
+            {keyTestResult && (
+              <div
+                className={`mt-2 p-2.5 rounded-xl text-xs flex items-start gap-2 border ${
+                  keyTestResult.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-red-500/10 border-red-500/30 text-red-300'
+                }`}
+              >
+                {keyTestResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span>{keyTestResult.msg}</span>
+              </div>
+            )}
             <p className="text-[10px] mt-1 text-slate-500">يُستخدم لتحليل الملفات وتقييم الأطباق. يُخزن محلياً فقط.</p>
           </div>
 
